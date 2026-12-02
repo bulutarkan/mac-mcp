@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -278,6 +279,23 @@ class ChromeBackgroundBridge:
         await websocket.send_json(payload)
 
     def _request(self, message_type: str, payload: Dict[str, Any], *, timeout_s: float) -> Dict[str, Any]:
+        # Validate before registering a pending request, so invalid deadlines cannot orphan entries.
+        try:
+            timeout_value = float(timeout_s)
+            if not math.isfinite(timeout_value):
+                raise ValueError("nonfinite timeout")
+            wait_timeout = max(1.0, timeout_value)
+            if wait_timeout > threading.TIMEOUT_MAX:
+                raise ValueError("timeout exceeds platform wait limit")
+            deadline_unix_ms = None
+            if message_type in {"execute_js", "dispatch_mouse", "set_file_input", "handle_dialog", "gesture", "print_pdf"} and "chrome_tab_id" in payload:
+                deadline_unix_ms = int((time.time() + wait_timeout) * 1000) - 250
+        except (TypeError, ValueError, OverflowError):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"ok": False, "error": "invalid_chrome_rpc_timeout", "retryable": False,
+                        "message": "Chrome request timeout must be finite and within the platform wait limit."},
+            ) from None
         request_id = uuid.uuid4().hex
         pending = _Pending(event=threading.Event())
         if not self.is_connected():
@@ -297,11 +315,13 @@ class ChromeBackgroundBridge:
                 )
             self._pending[request_id] = pending
 
-        message = {"type": message_type, "request_id": request_id, **payload}
         try:
+            message = {"type": message_type, "request_id": request_id, **payload}
+            if deadline_unix_ms is not None:
+                message["deadline_unix_ms"] = deadline_unix_ms
             future = asyncio.run_coroutine_threadsafe(self._send(websocket, message), loop)
-            future.result(timeout=max(1.0, min(float(timeout_s), 3.0)))
-            if not pending.event.wait(timeout=max(1.0, float(timeout_s))):
+            future.result(timeout=min(wait_timeout, 3.0))
+            if not pending.event.wait(timeout=wait_timeout):
                 raise HTTPException(
                     status_code=status.HTTP_504_GATEWAY_TIMEOUT,
                     detail={
@@ -317,9 +337,11 @@ class ChromeBackgroundBridge:
                 detail = {
                     "ok": False,
                     "error": error,
-                    "retryable": error != "browser_dialog_open",
+                    "retryable": error not in {"browser_dialog_open", "chrome_tab_queue_deadline_expired", "chrome_execute_js_deadline_before_dispatch", "chrome_tab_queue_stale_connection"},
                     "message": str(response.get("message") or "Chrome background browser request failed."),
                 }
+                if error in {"chrome_tab_queue_deadline_expired", "chrome_execute_js_deadline_before_dispatch", "chrome_tab_queue_stale_connection"}:
+                    detail["outcome_unknown"] = False
                 for key in ("dialog", "steps_done", "frames"):
                     if key in response:
                         detail[key] = response[key]

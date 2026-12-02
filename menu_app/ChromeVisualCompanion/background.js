@@ -156,13 +156,87 @@ const ourSessions = new Set();
 // so it never meets this companion's own session ("Another debugger is already attached").
 const tabQueues = new Map();
 
-function withTab(tabId, work) {
-  const previous = tabQueues.get(tabId) || Promise.resolve();
-  const run = previous.catch(() => {}).then(work);
-  const tail = run.catch(() => {});
-  tabQueues.set(tabId, tail);
-  tail.then(() => { if (tabQueues.get(tabId) === tail) tabQueues.delete(tabId); });
-  return run;
+// Deadlines are admission limits, NOT cancellation of an already-dispatched RPC.
+function makeTabAdmission(message, isCurrent) {
+  const d = message.deadline_unix_ms;
+  const wall = typeof d === 'number' && Number.isFinite(d) ? d : null;
+  const mono = wall === null ? null : performance.now() + Math.max(0, wall - Date.now());
+  function blocked() {
+    if (!isCurrent()) return 'chrome_tab_queue_stale_connection';
+    if (wall !== null && (Date.now() >= wall || performance.now() >= mono))
+      return 'chrome_tab_queue_deadline_expired';
+    return null;
+  }
+  function refuse(reason, beforeEvaluation = false) {
+    // Never send a queued result to a replacement websocket.
+    if (!isCurrent()) return;
+    if (beforeEvaluation && reason === 'chrome_tab_queue_deadline_expired')
+      reason = 'chrome_execute_js_deadline_before_dispatch';
+    send({type: 'result', request_id: String(message.request_id || ''), ok: false,
+      error: reason, retryable: false, outcome_unknown: false,
+      message: beforeEvaluation ? 'The requested JavaScript was not dispatched. Inspect the target before a fresh request.' :
+        'Queued operation was not dispatched. Inspect the target before a fresh request.'});
+  }
+  return {blocked, refuse, delay: wall === null ? null : Math.max(0, mono - performance.now())};
+}
+
+function cleanTabQueue(tabId, queue) {
+  if (!queue.running && !queue.waiting.length && tabQueues.get(tabId) === queue)
+    tabQueues.delete(tabId);
+}
+
+function drainTabQueue(tabId, queue) {
+  if (queue.running) return;
+  while (queue.waiting.length) {
+    const job = queue.waiting.shift();
+    if (job.phase !== 'queued') continue;
+    const reason = job.admission && job.admission.blocked();
+    if (reason) { job.cancel(reason); continue; }
+    queue.running = true;
+    // Keep the exclusive slot until the actual handler settles, including its finally block.
+    // In particular, never race Runtime.evaluate against a timer and detach early.
+    Promise.resolve().then(() => {
+      if (job.phase !== 'queued') return;
+      const error = job.admission && job.admission.blocked();
+      if (error) { job.cancel(error); return; }
+      job.phase = 'running';
+      if (job.timer !== undefined) clearTimeout(job.timer);
+      return job.work();
+    }).then(job.resolve, job.reject).finally(() => {
+      queue.running = false;
+      drainTabQueue(tabId, queue);
+    });
+    return;
+  }
+  cleanTabQueue(tabId, queue);
+}
+
+function withTab(tabId, work, admission = null) {
+  let queue = tabQueues.get(tabId);
+  if (!queue) { queue = {running: false, waiting: []}; tabQueues.set(tabId, queue); }
+  const done = new Promise((resolve, reject) => {
+    const job = {phase: 'queued', timer: undefined, work, admission, resolve, reject};
+    job.cancel = (reason) => {
+      if (job.phase !== 'queued') return;
+      job.phase = 'cancelled';
+      if (job.timer !== undefined) clearTimeout(job.timer);
+      const index = queue.waiting.indexOf(job);
+      if (index >= 0) queue.waiting.splice(index, 1);
+      try { if (admission) admission.refuse(reason); } catch (_) {}
+      resolve();
+      cleanTabQueue(tabId, queue);
+    };
+    const reason = admission && admission.blocked();
+    if (reason) { job.cancel(reason); return; }
+    queue.waiting.push(job);
+    // Expired waiters are removed even if a predecessor never settles.
+    if (admission && admission.delay !== null && admission.delay <= 2147483647)
+      job.timer = setTimeout(() => job.cancel('chrome_tab_queue_deadline_expired'), admission.delay);
+    drainTabQueue(tabId, queue);
+  });
+  // Callers deliberately dispatch with void; prevent an unhandled rejection.
+  done.catch(() => {});
+  return done;
 }
 
 function debuggerAttach(target) {
@@ -316,7 +390,7 @@ function dialogResult(requestId, tabId, params) {
   };
 }
 
-async function handleExecuteJs(message) {
+async function handleExecuteJs(message, admission = null) {
   const requestId = String(message.request_id || '');
   const tabId = Number(message.chrome_tab_id);
   const js = String(message.js || '');
@@ -328,13 +402,23 @@ async function handleExecuteJs(message) {
   let attached = false;
   let keepSession = false;
   const watcher = dialogWatcher(tabId);
+  function refusedBeforeEvaluation() {
+    const reason = admission && admission.blocked();
+    if (!reason) return false;
+    admission.refuse(reason, true);
+    return true;
+  }
   try {
+    if (refusedBeforeEvaluation()) return;
     const tab = await chrome.tabs.get(tabId);
+    if (refusedBeforeEvaluation()) return;
     if (tab.active === true) { /* active is allowed; transport itself never activates it */ }
     await debuggerAttach(target);
     attached = true;
+    if (refusedBeforeEvaluation()) return;
     // Page.enable also reports a dialog that was already open before we attached.
     await enablePage(target);
+    if (refusedBeforeEvaluation()) return;
     const known = openDialogs.get(tabId);
     if (known) {
       // A trivial script answers at once unless the dialog still blocks the page.
@@ -367,6 +451,7 @@ async function handleExecuteJs(message) {
         return;
       }
     }
+    if (refusedBeforeEvaluation()) return;
     const evaluation = debuggerCommand(evalTarget, 'Runtime.evaluate', evalParams).then((out) => ({out}));
     const first = await Promise.race([evaluation, watcher.promise.then((dialog) => ({dialog}))]);
     if (first.dialog) {
@@ -685,7 +770,10 @@ function connect(trigger) {
       handle_dialog: handleDialog, gesture: handleGesture, print_pdf: handlePrintPdf
     };
     const handler = message && handlers[message.type];
-    if (handler) void withTab(Number(message.chrome_tab_id), () => handler(message));
+    if (handler) {
+      const admission = makeTabAdmission(message, () => socket === ws && ws.readyState === WebSocket.OPEN);
+      void withTab(Number(message.chrome_tab_id), () => handler(message, admission), admission);
+    }
   });
   ws.addEventListener('close', (event) => {
     note('close', {code: event.code, clean: event.wasClean, accepted});
