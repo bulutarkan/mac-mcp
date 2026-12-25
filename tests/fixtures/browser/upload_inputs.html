@@ -1,0 +1,23 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Uploads</title></head>
+<body>
+<p id="log"></p>
+<label>Kept <input type="file" id="keeps"></label>
+<label>Emptied <input type="file" id="empties"></label>
+<div id="holder"><label>Replaced <input type="file" id="replaced"></label></div>
+<label>Late <input type="file" id="reloads"></label>
+<script>
+// What real sites do once they have the file: keep it, empty the input so the same file can be picked again
+// (editors such as Medium), or render a new input in its place (React forms).
+const log = (text) => { document.getElementById('log').textContent += text + ';'; };
+document.getElementById('empties').addEventListener('change', (event) => {
+  const file = event.target.files[0];
+  if (file) { log('uploaded ' + file.name); event.target.value = ''; }
+});
+document.getElementById('replaced').addEventListener('change', (event) => {
+  log('uploaded ' + event.target.files[0].name);
+  document.getElementById('holder').innerHTML = '<img alt="preview">';
+});
+document.getElementById('reloads').addEventListener('change', () => { location.href = location.pathname + '?sent=1'; });
+</script>
+</body></html>

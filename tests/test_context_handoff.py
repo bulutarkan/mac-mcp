@@ -378,6 +378,7 @@ class ContextHandoffBrowserUploadTests(unittest.TestCase):
             })()
             bridge_result = {"ok": True, "metadata": '{"count":1,"name":"upload.pdf","size":4,"lastModified":1}'}
             with patch("mcp_server.tools_browser._tab_lease", return_value=nullcontext(lease_target)), \
+                 patch("mcp_server.tools_browser._execute_js_for_target", return_value="{}"), \
                  patch("mcp_server.tools_browser.chrome_background_bridge.request_set_file_input", return_value=bridge_result) as bridge:
                 result = browser_upload_artifact(
                     self.settings, "Google Chrome", "#file", artifact["artifact_id"], str(path),

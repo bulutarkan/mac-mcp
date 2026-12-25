@@ -29,7 +29,9 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from mcp_server import applescript_host, browser_tabs, tools_browser
+from fastapi import HTTPException
+
+from mcp_server import applescript_host, artifact_pipeline, browser_tabs, tools_browser
 from mcp_server import tools_browser_agent as agent
 from mcp_server.security import load_settings
 
@@ -985,6 +987,109 @@ class BrowserPageIntegrationTests(unittest.TestCase):
             out = self.tools("follow_a.html").act(steps)
             private = [key for row in [out, *out["actions"]] for key in row if key.startswith("_")]
             self.assertEqual([], private, steps)
+
+    # browser_upload_artifact against a page that reacts to the file like real sites do. Only what a headless
+    # browser has no equivalent for is replaced: the native Open panel (the file is set the way the browser
+    # itself does it, events included) and the window and focus handling.
+
+    def upload_file(self) -> None:
+        folder = Path(tempfile.mkdtemp(prefix="mac-mcp-upload-"))
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        self.file = folder / "kapak görseli.png"
+        self.file.write_bytes(b"cover" * 40)
+        self.artifact = artifact_pipeline.register_artifact(self.file)
+
+    def pick(self, page: Page, selector: str, path: Path) -> None:
+        found = page.cmd("Runtime.evaluate", expression=f"document.querySelector({json.dumps(selector)})")
+        page.cmd("DOM.setFileInputFiles", files=[str(path)], objectId=found["result"]["objectId"])
+
+    def upload(self, browser: str, selector: str, picked: Path = None, dialog_error: str = "",
+               pick: bool = True) -> dict:
+        if not hasattr(self, "file"):
+            self.upload_file()
+        page = self.page = self.open("upload_inputs.html")
+        tools = Tools(page, self.url)
+
+        def dialog(**_kwargs):
+            if pick:
+                self.pick(page, selector, picked or self.file)
+            if dialog_error:
+                raise artifact_pipeline.ArtifactError(dialog_error, "panel")
+            return {"ok": True, "mode": "open", "selected": True, "panel_closed": True}
+
+        def bridge(_tab, css_selector, path, timeout_s):
+            # What the companion does: set the file, then look at the input once.
+            self.pick(page, css_selector, picked or Path(path))
+            shown = page.js("(()=>{const el=document.querySelector(" + json.dumps(css_selector) + ");"
+                            "const f=el&&el.files&&el.files[0];"
+                            "return f?JSON.stringify({count:el.files.length,name:f.name,size:f.size}):''})()")
+            if not shown:
+                raise HTTPException(502, {"ok": False, "error": "chrome_set_file_input_failed", "retryable": True,
+                                          "message": "file_input_not_set"})
+            return {"ok": True, "metadata": shown}
+
+        @contextmanager
+        def lease(*_args, **_kwargs):
+            yield tools.target
+        with ExitStack() as stack:
+            for name, value in {
+                "_tab_lease": lease, "_execute_js_for_target": lambda _b, js, _t, timeout_s: page.js(js),
+                "ask_confirmation": lambda *_a, **_k: {"ok": True, "confirmed": True},
+                "_run_osascript": lambda *_a, **_k: "42",
+                "_prepare_safari_upload_tab": lambda _t: {"changed": False},
+                "wait_for_file_dialog": lambda *_a, **_k: True, "drive_native_file_dialog": dialog,
+            }.items():
+                stack.enter_context(patch.object(tools_browser, name, value))
+            stack.enter_context(patch.object(tools_browser.chrome_background_bridge, "request_set_file_input",
+                                             side_effect=bridge))
+            return tools_browser.browser_upload_artifact(
+                tools.settings, browser, selector, self.artifact["artifact_id"], str(self.file),
+                tab_handle=Tools.HANDLE, preserve_focus=False)
+
+    def refused(self, *args, **kwargs) -> dict:
+        with self.assertRaises(HTTPException) as raised:
+            self.upload(*args, **kwargs)
+        return raised.exception.detail
+
+    def test_a_page_that_takes_the_file_and_clears_its_input_is_a_success(self) -> None:
+        for browser in ("Safari", "Google Chrome"):
+            for selector, how in (("#keeps", "file_input"), ("#empties", "page_received_file"),
+                                  ("#replaced", "page_received_file")):
+                with self.subTest(browser=browser, selector=selector):
+                    out = self.upload(browser, selector)
+                    self.assertTrue(out["ok"], out)
+                    self.assertEqual(how, out["upload_confirmed_by"])
+                    self.assertEqual((1, 200), (out["file_input"]["count"], out["file_input"]["size"]))
+                    if selector != "#keeps":
+                        self.assertIn("uploaded kapak", self.page.js("document.getElementById('log').textContent"))
+
+    def test_a_different_file_is_still_refused_and_named(self) -> None:
+        self.upload_file()
+        other = self.file.with_name("other.png")
+        other.write_bytes(b"x")
+        for browser in ("Safari", "Google Chrome"):
+            for selector in ("#keeps", "#empties"):
+                with self.subTest(browser=browser, selector=selector):
+                    detail = self.refused(browser, selector, picked=other)
+                    self.assertEqual("artifact_upload_identity_mismatch", detail["error"])
+                    self.assertEqual({"name": "other.png", "size": 1}, detail["page_file"])
+
+    def test_no_evidence_is_never_called_a_success(self) -> None:
+        # Nothing reached the page, or the page went away with the only proof.
+        for selector, pick in (("#keeps", False), ("#reloads", True)):
+            with self.subTest(selector=selector):
+                detail = self.refused("Safari", selector, pick=pick)
+                self.assertEqual("artifact_upload_unconfirmed", detail["error"])
+                self.assertFalse(detail["retryable"])
+
+    def test_a_panel_reported_as_stuck_does_not_undo_a_file_the_page_has(self) -> None:
+        self.assertTrue(self.upload("Safari", "#empties", dialog_error="FILE_DIALOG_DID_NOT_CLOSE")["ok"])
+        detail = self.refused("Safari", "#empties", dialog_error="FILE_DIALOG_DID_NOT_CLOSE", pick=False)
+        self.assertEqual("FILE_DIALOG_DID_NOT_CLOSE", detail["reason_code"])
+
+    def test_the_page_can_not_see_the_receipt_in_its_globals(self) -> None:
+        self.upload("Safari", "#keeps")
+        self.assertEqual([], self.page.js("Object.keys(window).filter((key) => /mcp/i.test(key))"))
 
 
 if __name__ == "__main__":

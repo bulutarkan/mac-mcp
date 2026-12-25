@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 import contextvars
 from contextlib import ExitStack, contextmanager
@@ -2147,6 +2148,83 @@ def _browser_file_metadata_js(css_selector: str) -> str:
     )
 
 
+# How long a page may take to show the picked file: Safari hands it over after its panel has closed.
+_UPLOAD_CONFIRM_WAIT_S = 3.0
+
+
+def _upload_receipt_arm_js(css_selector: str, token: str, *, click: bool = False) -> str:
+    """Note the file the input receives. Many sites take the file and empty or replace the input in the same
+    moment, so looking at the input afterwards says nothing was picked although the upload is running."""
+    return (
+        "(()=>{const el=document.querySelector(" + json.dumps(css_selector) + ");"
+        "if(!el)return JSON.stringify({ok:false,error:'not_found'});"
+        "if(!(el instanceof HTMLInputElement)||el.type!=='file')return JSON.stringify({ok:false,error:'not_file_input'});"
+        "const key=" + json.dumps("__macMcpUpload_" + token) + ",state={el,file:null},places=[window,el],types=['input','change'];"
+        "const note=(event)=>{const f=event.target===el&&el.files&&el.files[0];"
+        "if(f&&!state.file)state.file={count:el.files.length,name:f.name,size:f.size,lastModified:f.lastModified};};"
+        "const each=(call)=>places.forEach((place)=>types.forEach((type)=>place[call](type,note,true)));"
+        "each('addEventListener');"
+        "Object.defineProperty(window,key,{value:state,configurable:true,enumerable:false});"
+        "setTimeout(()=>{each('removeEventListener');delete window[key];},120000);"
+        + ("el.click();" if click else "")
+        + "return JSON.stringify({ok:true});})()"
+    )
+
+
+def _upload_receipt_read_js(css_selector: str, token: str) -> str:
+    return (
+        "(()=>{const show=(el)=>{const f=el&&el.files&&el.files[0];"
+        "return f?{count:el.files.length,name:f.name,size:f.size,lastModified:f.lastModified}:null;};"
+        "const state=window[" + json.dumps("__macMcpUpload_" + token) + "];"
+        "return JSON.stringify({ok:true,armed:!!state,noted:!!(state&&state.file),current:show(document.querySelector(" + json.dumps(css_selector) + ")),"
+        "received:state?(state.file||show(state.el)):null});})()"
+    )
+
+
+def _is_artifact_file(shown: Any, artifact: Dict[str, Any]) -> bool:
+    def name(value: Any) -> str:
+        return unicodedata.normalize("NFC", str(value or ""))  # "ö" may come back as "o" + diaeresis
+    try:
+        return (
+            isinstance(shown, dict) and int(shown.get("count") or 0) >= 1
+            and name(shown.get("name")) == name(artifact.get("filename"))
+            and int(shown.get("size", -1)) == int(artifact.get("size", -2))
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _confirm_upload(b: str, css_selector: str, target: Any, artifact: Dict[str, Any], token: str, *,
+                    wait_s: float = _UPLOAD_CONFIRM_WAIT_S, other: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], str]:
+    """The file the page got and how that is known; raises when it is another file, or when nothing proves it."""
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            page = json.loads(_execute_js_for_target(b, _upload_receipt_read_js(css_selector, token), target, timeout_s=5) or "{}")
+        except (HTTPException, json.JSONDecodeError):
+            page = {}  # e.g. the page is loading: no evidence either way
+        for shown, how in ((page.get("current"), "file_input"), (page.get("received"), "page_received_file")):
+            if _is_artifact_file(shown, artifact):
+                return {"ok": True, **shown}, how
+        # Before the page is told about a new file, the input may still hold an older one: keep waiting.
+        other = page.get("received") or page.get("current") or other
+        if time.monotonic() >= deadline or page.get("noted") or page.get("armed") is False:
+            break
+        time.sleep(0.15)
+    if other:
+        raise HTTPException(status.HTTP_409_CONFLICT, {
+            "ok": False, "error": "artifact_upload_identity_mismatch", "retryable": False,
+            "message": f"The page holds a different file than the registered artifact ({b}).",
+            "page_file": {"name": str(other.get("name") or "")[:255], "size": other.get("size")},
+            "expected_file": {"name": artifact.get("filename"), "size": artifact.get("size")},
+        })
+    raise HTTPException(status.HTTP_409_CONFLICT, {
+        "ok": False, "error": "artifact_upload_unconfirmed", "reason_code": "OUTCOME_UNKNOWN", "retryable": False,
+        "message": "The file was picked, but the page does not show that it arrived (it may have reloaded). "
+                   "Look at the page before trying again: the upload may already be there.",
+    })
+
+
 def _prepare_safari_upload_tab(target: browser_tabs.TabTarget) -> Dict[str, Any]:
     rows = browser_tabs.list_tabs("Safari")
     previous = next(
@@ -2281,24 +2359,42 @@ def browser_upload_artifact(
                     "message": str(exc), **exc.extra,
                 }) from exc
         if b == "Google Chrome":
+            token = uuid.uuid4().hex
             try:
-                if handoff_id:
-                    mark_handoff_consumed(handoff_id, consumer="browser_upload_artifact:chrome")
+                armed = bool(json.loads(_execute_js_for_target(
+                    b, _upload_receipt_arm_js(css_selector, token), target, timeout_s=5) or "{}").get("ok"))
+            except (HTTPException, json.JSONDecodeError, AttributeError):
+                armed = False  # the request below names what is wrong with the page or the selector
+            if handoff_id:
+                mark_handoff_consumed(handoff_id, consumer="browser_upload_artifact:chrome")
+            metadata: Dict[str, Any] = {}
+            confirmed_by = "file_input"
+            try:
                 response = chrome_background_bridge.request_set_file_input(
                     target.native_id, css_selector, str(artifact["path"]), timeout_s=timeout_s,
                 )
                 metadata = json.loads(str(response.get("metadata") or "{}"))
+            except HTTPException as exc:
+                # The companion looks at the input once, right after setting it: too late for a page that empties it.
+                failed = exc.detail if isinstance(exc.detail, dict) else {}
+                if not armed or failed.get("error") not in {"chrome_set_file_input_failed", "chrome_background_transport_timeout"}:
+                    raise
+                try:
+                    metadata, confirmed_by = _confirm_upload(b, css_selector, target, artifact, token)
+                except HTTPException as unconfirmed:
+                    file_was_set = failed.get("message") == "file_input_not_set"
+                    if file_was_set or unconfirmed.detail.get("error") == "artifact_upload_identity_mismatch":
+                        raise unconfirmed from exc
+                    raise exc
             except (ValueError, TypeError, json.JSONDecodeError) as exc:
                 raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"Chrome file input verification failed: {exc}") from exc
-            if int(metadata.get("count") or 0) < 1 or metadata.get("name") != artifact.get("filename") or int(metadata.get("size") or -1) != int(artifact.get("size") or -2):
-                raise HTTPException(status.HTTP_409_CONFLICT, {
-                    "ok": False, "error": "artifact_upload_identity_mismatch",
-                    "message": "Chrome file input metadata did not match the registered artifact.",
-                })
+            if not _is_artifact_file(metadata, artifact):
+                metadata, confirmed_by = _confirm_upload(
+                    b, css_selector, target, artifact, token, wait_s=0, other=metadata if metadata.get("count") else None)
             artifact = resolve_artifact(artifact_id, expected_path=path, verify_hash=True)
             return {
                 "ok": True, "browser": b, "tab_handle": target.tab_handle,
-                "artifact": artifact, "file_input": metadata,
+                "artifact": artifact, "file_input": metadata, "upload_confirmed_by": confirmed_by,
                 "transport": "chrome_debugger_dom_set_file_input", "focus_preserved": True,
                 **({"handoff_id": handoff_id, "handoff_consumed": True} if handoff_id else {}),
             }
@@ -2379,14 +2475,9 @@ def _safari_upload(b: str, target: Any, artifact: Dict[str, Any], artifact_id: s
     safari_tab_restore: Optional[Dict[str, Any]] = None
     try:
         safari_tab_state = _prepare_safari_upload_tab(target)
-        sel = json.dumps(css_selector)
-        open_js = (
-            "(()=>{const el=document.querySelector(" + sel + ");"
-            "if(!el)return JSON.stringify({ok:false,error:'not_found'});"
-            "if(!(el instanceof HTMLInputElement)||el.type!=='file')return JSON.stringify({ok:false,error:'not_file_input'});"
-            "el.click();return JSON.stringify({ok:true});})()"
-        )
-        opened_raw = _execute_js_for_target(b, open_js, target, timeout_s=min(timeout_s, 20))
+        token = uuid.uuid4().hex
+        opened_raw = _execute_js_for_target(
+            b, _upload_receipt_arm_js(css_selector, token, click=True), target, timeout_s=min(timeout_s, 20))
         try:
             opened = json.loads(opened_raw or "{}")
         except json.JSONDecodeError:
@@ -2399,6 +2490,7 @@ def _safari_upload(b: str, target: Any, artifact: Dict[str, Any], artifact_id: s
             raise HTTPException(status.HTTP_409_CONFLICT, {
                 "ok": False, "error": "file_dialog_not_opened", "retryable": False,
             })
+        confirmed: Optional[Tuple[Dict[str, Any], str]] = None
         try:
             if handoff_id:
                 mark_handoff_consumed(handoff_id, consumer="browser_upload_artifact:safari")
@@ -2411,30 +2503,32 @@ def _safari_upload(b: str, target: Any, artifact: Dict[str, Any], artifact_id: s
                 "message": str(exc), **exc.extra,
             }) from exc
         except ArtifactError as exc:
-            raise HTTPException(status.HTTP_409_CONFLICT, {
-                "ok": False, "error": exc.code.lower(), "reason_code": exc.code,
-                "message": str(exc), **exc.extra,
-            }) from exc
-        verify_raw = _execute_js_for_target(b, _browser_file_metadata_js(css_selector), target, timeout_s=min(timeout_s, 20))
-        try:
-            metadata = json.loads(verify_raw or "{}")
-        except json.JSONDecodeError as exc:
-            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Safari file input verification returned invalid JSON.") from exc
-        if not metadata.get("ok") or int(metadata.get("count") or 0) < 1 or metadata.get("name") != artifact.get("filename") or int(metadata.get("size") or -1) != int(artifact.get("size") or -2):
-            raise HTTPException(status.HTTP_409_CONFLICT, {
-                "ok": False, "error": "artifact_upload_identity_mismatch",
-                "message": "Safari file input metadata did not match the registered artifact.",
-            })
+            dialog = {"ok": False, "reason_code": exc.code}
+            try:
+                # A panel misread as stuck does not undo a file the page already has.
+                if exc.code.startswith("FILE_DIALOG_"):
+                    confirmed = _confirm_upload(b, css_selector, target, artifact, token, wait_s=0)
+            except HTTPException:
+                pass
+            if confirmed is None:
+                raise HTTPException(status.HTTP_409_CONFLICT, {
+                    "ok": False, "error": exc.code.lower(), "reason_code": exc.code,
+                    "message": str(exc), **exc.extra,
+                }) from exc
+        metadata, confirmed_by = confirmed or _confirm_upload(b, css_selector, target, artifact, token)
         artifact = resolve_artifact(artifact_id, expected_path=path, verify_hash=True)
         result: Dict[str, Any] = {
             "ok": True, "browser": b, "tab_handle": target.tab_handle,
-            "artifact": artifact, "file_input": metadata, "dialog": dialog,
+            "artifact": artifact, "file_input": metadata, "upload_confirmed_by": confirmed_by, "dialog": dialog,
             "transport": "safari_native_open_panel",
             **({"handoff_id": handoff_id, "handoff_consumed": True} if handoff_id else {}),
         }
     finally:
         if safari_tab_state is not None:
-            safari_tab_restore = _restore_safari_upload_tab(safari_tab_state)
+            try:
+                safari_tab_restore = _restore_safari_upload_tab(safari_tab_state)
+            except Exception as exc:  # putting the tab back never decides whether the upload worked
+                safari_tab_restore = {"attempted": True, "ok": False, "exact": False, "message": str(exc)}
         if preserve_focus and focus_context is not None:
             decision, _ = native_focus.post_action_focus_decision(
                 focus_context, {"pid": safari_pid, "window_index": target.window_index}
@@ -2448,6 +2542,8 @@ def _safari_upload(b: str, target: Any, artifact: Dict[str, Any], artifact_id: s
                 focus_user_changed = True
             else:
                 focus_restore_ok = True
+    # The page has the file: a window that did not go back is a warning, never a reason to upload it again.
+    warnings: List[str] = []
     if safari_tab_restore is not None:
         result["tab_restore_attempted"] = bool(safari_tab_restore.get("attempted"))
         result["tab_restore_ok"] = bool(safari_tab_restore.get("ok"))
@@ -2457,11 +2553,7 @@ def _safari_upload(b: str, target: Any, artifact: Dict[str, Any], artifact_id: s
         if safari_tab_restore.get("message"):
             result["tab_restore_message"] = safari_tab_restore.get("message")
         if safari_tab_restore.get("ok") is False:
-            return {
-                **result, "ok": False, "reason_code": "TAB_RESTORE_FAILED",
-                "error": "artifact upload succeeded but the previous Safari tab could not be restored",
-                "automatic_retry": False,
-            }
+            warnings.append("The page has the file, but the previous Safari tab could not be brought back.")
     if preserve_focus:
         result["focus_restore_attempted"] = focus_restore_attempted
         result["focus_restore_ok"] = focus_restore_ok
@@ -2471,11 +2563,9 @@ def _safari_upload(b: str, target: Any, artifact: Dict[str, Any], artifact_id: s
             result["focus_restore_message"] = focus_restore_message
         result["focus_preserved"] = bool(focus_restore_ok or focus_user_changed)
         if focus_restore_attempted and focus_restore_ok is False:
-            return {
-                **result, "ok": False, "reason_code": "FOCUS_RESTORE_FAILED",
-                "error": "artifact upload succeeded but previous focus could not be restored",
-                "automatic_retry": False,
-            }
+            warnings.append("The page has the file, but the window that was in front could not be brought back.")
+    if warnings:
+        result["warnings"] = warnings
     return result
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import unittest
 from contextlib import nullcontext
@@ -221,6 +222,58 @@ class ForegroundCapabilityGuardTests(unittest.TestCase):
         self.assertEqual({"pid": 42, "window_handle": "owner-window"}, safari.call_args.kwargs["focus_context"])
         self.assertIsNone(current_foreground_authorization())  # the grant ends with the upload
 
+    def _finished_safari_upload(self, *, read, tab_restore=None, focus_restore=(True, None, True)):
+        """_safari_upload with a picked file; `read` is what the page answers once the panel closed."""
+        from mcp_server import tools_browser as tb
+        from mcp_server.foreground_guard import foreground_authorization
+        target = type("Target", (), {"tab_handle": "btab_fake", "window_index": 1, "url": "https://upload.example.test"})()
+        artifact = {"artifact_id": "artifact_fake", "path": "/tmp/k.webp", "filename": "kapak g\u00f6rseli.webp", "size": 9}
+        restore = {"return_value": {"attempted": True, "ok": True, "exact": True}} if tab_restore is None else tab_restore
+        answers = iter(['{"ok":true}', *read])
+        with patch.object(tb, "resolve_artifact", return_value=artifact), \
+             patch.object(tb, "_run_osascript", return_value="42"), \
+             patch.object(tb, "_prepare_safari_upload_tab", return_value={"changed": True}), \
+             patch.object(tb, "_restore_safari_upload_tab", **restore), \
+             patch.object(tb, "_execute_js_for_target", side_effect=lambda *_a, **_k: next(answers)), \
+             patch.object(tb, "wait_for_file_dialog", return_value=True), \
+             patch.object(tb, "drive_native_file_dialog", return_value={"ok": True}), \
+             patch.object(tb.native_focus, "post_action_focus_decision", return_value=("restore", None)), \
+             patch.object(tb.native_focus, "restore_focus_context", return_value=focus_restore), \
+             foreground_authorization("test"):
+            return tb._safari_upload("Safari", target, artifact, "artifact_fake", "/tmp/k.webp", "#file", 20, True, None,
+                                     focus_context={"pid": 7, "window_handle": "owner"})
+
+    @staticmethod
+    def _page_file(name="kapak g\u00f6rseli.webp", size=9):
+        file = {"count": 1, "name": name, "size": size, "lastModified": 1}
+        return json.dumps({"ok": True, "armed": True, "noted": True, "current": None, "received": file})
+
+    def test_an_uploaded_file_stays_a_success_when_the_window_could_not_go_back(self) -> None:
+        for kwargs in ({"tab_restore": {"return_value": {"attempted": True, "ok": False, "message": "tab closed"}}},
+                       {"tab_restore": {"side_effect": RuntimeError("Safari did not list its tabs")}},
+                       {"focus_restore": (False, "window gone", False)}):
+            with self.subTest(**kwargs):
+                out = self._finished_safari_upload(read=[self._page_file()], **kwargs)
+                self.assertTrue(out["ok"], out)
+                self.assertNotIn("error", out)
+                self.assertEqual(1, len(out["warnings"]))
+
+    def test_a_file_that_reaches_the_page_a_moment_later_is_waited_for(self) -> None:
+        nothing = json.dumps({"ok": True, "armed": True, "current": None, "received": None})
+        out = self._finished_safari_upload(read=[nothing, nothing, self._page_file()])
+        self.assertTrue(out["ok"], out)
+        self.assertNotIn("warnings", out)
+
+    def test_an_older_file_in_the_input_is_not_mistaken_for_the_answer(self) -> None:
+        old = {"count": 1, "name": "old.webp", "size": 3, "lastModified": 1}
+        before = json.dumps({"ok": True, "armed": True, "noted": False, "current": old, "received": old})
+        self.assertTrue(self._finished_safari_upload(read=[before, self._page_file()])["ok"])
+
+    def test_a_decomposed_file_name_is_the_same_file(self) -> None:
+        import unicodedata
+        name = unicodedata.normalize("NFD", "kapak g\u00f6rseli.webp")
+        self.assertTrue(self._finished_safari_upload(read=[self._page_file(name)])["ok"])
+
     def test_chrome_background_upload_path_does_not_require_foreground_capability(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "upload.pdf"
@@ -238,6 +291,7 @@ class ForegroundCapabilityGuardTests(unittest.TestCase):
             bridge = {"ok": True, "metadata": '{"count":1,"name":"upload.pdf","size":4,"lastModified":1}'}
             with patch("mcp_server.tools_browser.resolve_artifact", return_value=artifact), \
                  patch("mcp_server.tools_browser._tab_lease", return_value=nullcontext(target)), \
+                 patch("mcp_server.tools_browser._execute_js_for_target", return_value="{}"), \
                  patch("mcp_server.tools_browser.chrome_background_bridge.request_set_file_input", return_value=bridge) as send:
                 result = browser_upload_artifact(
                     load_settings(), "Google Chrome", "#file", "artifact_test", str(path), tab_handle="btab_test"

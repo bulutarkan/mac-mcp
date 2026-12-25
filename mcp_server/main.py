@@ -2865,6 +2865,8 @@ def create_app():
             "(a dialog naming the file and the site). On Allow, Safari comes forward for that one upload and the owner's "
             "window goes back; on Don't Allow or no answer the result is owner_declined_upload: nothing was selected, "
             "carry on with the rest of the task and do not ask again unless the owner wants to. "
+            "ok=true means the page has the file (upload_confirmed_by=page_received_file: it took the file and emptied its "
+            "input). artifact_upload_unconfirmed: look at the page before trying again, the file may already be there. "
             "This selects the file only; it does not submit the surrounding form."
         ),
     )
