@@ -898,6 +898,94 @@ class BrowserPageIntegrationTests(unittest.TestCase):
         self.assertGreater(len(pieces), 1)
         self.assertEqual(text, "".join(pieces), "pieces join back into the whole page")
 
+    def test_a_link_click_waits_for_its_page_and_the_next_steps_act_there(self) -> None:
+        tools = self.tools("follow_a.html")
+        batch = tools.act([{"type": "click", "query": "Guide", "role": "link"}, {"type": "read"}])
+        self.assertTrue(batch["ok"], batch)
+        click, read = batch["actions"]
+        self.assertEqual((True, "page_opened", "confirmed"), (click["page_ready"], click["verification"], click["outcome"]))
+        self.assertNotIn("confirm_hint", batch)
+        self.assertIn("Guide page", read["text"])
+        self.assertIn("This text arrived a moment later.", read["text"], "the page's late text is read too")
+        self.assertTrue(read["url"].endswith("follow_b.html"))
+
+    def test_a_batch_that_ends_on_a_new_page_says_what_is_there(self) -> None:
+        tools = self.tools("follow_a.html")
+        out = tools.act([{"type": "click", "query": "Guide", "role": "link"}])
+        self.assertTrue(out["ok"], out)
+        self.assertIn("Guide page", out["changes"]["headings"])
+        copy = [row for row in out["changes"]["controls"] if row.endswith(" button Copy text")]
+        self.assertEqual(1, len(copy), out["changes"])
+        # The listed id is a real one: the caller goes on with it, without an observe.
+        done = tools.act([{"type": "click", "element_id": copy[0].split(" ")[0]}])
+        self.assertTrue(done["ok"], done)
+        self.assertEqual("Copied", tools.page.js("document.querySelector('main button').textContent"))
+        for step in (*out["actions"], *done["actions"]):
+            self.assertFalse([key for key in step if key.startswith("_")], "no internal keys in the answer")
+
+    def test_a_menu_drawn_elsewhere_after_a_moment_is_the_clicks_effect(self) -> None:
+        tools = self.tools("follow_a.html")
+        out = tools.act([{"type": "click", "query": "More options"}, {"type": "click", "query": "Rename"}])
+        self.assertNotEqual("action_no_effect", out["actions"][0].get("error"), out)
+
+    def test_read_lists_where_the_page_leads(self) -> None:
+        tools = self.tools("follow_a.html")
+        links = tools.act([{"type": "read"}])["actions"][0]["links"]
+        self.assertIn("Guide -> /follow_b.html", links)
+        self.assertIn("Elsewhere -> https://other.test/x?q=1", links)
+        self.assertFalse([row for row in links if row.startswith(("Same page", "[14]"))], links)
+        self.assertNotIn("links", tools.act([{"type": "read", "links": False}])["actions"][0])
+
+    def test_a_selector_names_the_element_to_click(self) -> None:
+        tools = self.tools("follow_a.html")
+        # Two links lead to the same page, so either will do.
+        out = tools.act([{"type": "read"}, {"type": "click", "selector": "a[href='follow_b.html']"}, {"type": "read"},
+                         {"type": "click", "selector": "main button:has-text('Copy')"}])
+        self.assertTrue(out["ok"], out)
+        self.assertIn("Guide page", out["actions"][2]["text"])
+        self.assertEqual("Copied", tools.page.js("document.querySelector('main button').textContent"))
+
+    def test_a_selector_that_names_no_single_element_does_nothing_and_says_what_is_there(self) -> None:
+        tools = self.tools("follow_a.html")
+        for selector, error, near in (("a", "selector_ambiguous", "Guide"), ("a[title='More options']", "target_not_found", "More options"),
+                                      ("a[", "selector_invalid", None)):
+            out = tools.act([{"type": "click", "selector": selector}])
+            failed = out["actions"][0]
+            self.assertEqual((False, error), (out["ok"], failed["error"]), out)
+            self.assertFalse(out["mutation_dispatched"])
+            if near:
+                self.assertIn(near, [row.get("text") for row in failed["near_matches"]])
+        self.assertTrue(tools.act([{"type": "click", "selector": "a", "query": "Guide"}])["ok"], "words settle it")
+
+    def test_a_link_is_found_by_the_short_address_read_lists(self) -> None:
+        tools = self.tools("follow_a.html")
+        # The page writes "follow_b.html"; read lists it as /follow_b.html.
+        self.assertIn("Guide -> /follow_b.html", tools.act([{"type": "read"}])["actions"][0]["links"])
+        out = tools.act([{"type": "click", "selector": 'a[href="/follow_b.html"]'}, {"type": "read"}])
+        self.assertTrue(out["ok"], out)
+        self.assertIn("Guide page", out["actions"][1]["text"])
+
+    def test_a_link_repeated_in_a_closed_menu_is_clicked_where_a_click_reaches_it(self) -> None:
+        tools = self.tools("selector_twins.html")
+        out = tools.act([{"type": "click", "selector": "a[href='follow_b.html']"}, {"type": "read"}])
+        self.assertTrue(out["ok"], out)
+        self.assertIn("Guide page", out["actions"][1]["text"])
+
+    def test_a_look_alike_further_down_the_page_keeps_a_selector_ambiguous(self) -> None:
+        tools = self.tools("selector_twins.html")
+        out = tools.act([{"type": "click", "selector": "button.remove"}])
+        self.assertEqual((False, "selector_ambiguous", 2),
+                         (out["ok"], out["actions"][0]["error"], out["actions"][0]["match_count"]), out)
+        self.assertEqual("", tools.page.js("document.getElementById('log').textContent"))
+
+    def test_working_notes_of_a_step_never_reach_the_caller(self) -> None:
+        for steps in ([{"type": "click", "query": "Guide"}, {"type": "read"}], [{"type": "click", "query": "Guide"}],
+                      [{"type": "click", "query": "More options"}], [{"type": "click", "query": "Same page"}],
+                      [{"type": "click", "selector": "a"}]):
+            out = self.tools("follow_a.html").act(steps)
+            private = [key for row in [out, *out["actions"]] for key in row if key.startswith("_")]
+            self.assertEqual([], private, steps)
+
 
 if __name__ == "__main__":
     unittest.main()

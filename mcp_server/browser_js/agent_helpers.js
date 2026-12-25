@@ -428,7 +428,8 @@ function __mcpStartActionNetworkProbe(s,trace){
   setTimeout(function(){if(Number(s.networkProbeGeneration||0)!==gen)return;try{if(s.networkProbeFetchWrapper&&win.fetch===s.networkProbeFetchWrapper)win.fetch=s.networkProbeOriginalFetch;}catch(e){}try{if(X&&X.prototype&&s.networkProbeOpenWrapper&&X.prototype.open===s.networkProbeOpenWrapper)X.prototype.open=s.networkProbeOriginalXhrOpen;if(X&&X.prototype&&s.networkProbeSendWrapper&&X.prototype.send===s.networkProbeSendWrapper)X.prototype.send=s.networkProbeOriginalXhrSend;}catch(e){}s.networkProbeInstalled=false;s.networkProbeTrace=null;s.networkProbeFetchWrapper=null;s.networkProbeOpenWrapper=null;s.networkProbeSendWrapper=null;},250);
 }
 /* A change counts as the effect of an action only near it: in its row, form, card or dialog, or four boxes up;
-   or a dialog, alert or status message added anywhere. A clock or a feed elsewhere is not its effect (#391).
+   or a dialog, menu, list, alert, status message or floating panel with controls added anywhere (menus are often
+   drawn at the end of the page). A clock or a feed elsewhere is not its effect (#391).
    null: no record of where changes happened. */
 function __mcpNearTest(el){
   var scope=null;try{scope=el.closest('form,dialog,[role=dialog],li,tr,article,section,[role=row],[role=listitem],[role=tabpanel]');}catch(e){}
@@ -438,9 +439,17 @@ function __mcpNearTest(el){
 function __mcpRelatedMutation(el,since){
   var s=__mcpState(),list=s.recentMutations;if(!list||!el)return null;
   var near=__mcpNearTest(el);
+  function popup(n){return !!n&&n.nodeType===1&&/^(dialog|alertdialog|menu|listbox)$/.test(String(n.getAttribute('role')||''));}
+  /* A floating panel holding a control: fixed anywhere, or absolute close to the body, itself or just inside its wrapper. */
+  function panel(n){try{
+    if(!n.isConnected||!n.querySelector||!n.querySelector('button,a[href],input,select,textarea,[role=menuitem],[role=option],[role=button]'))return false;
+    var up=0;for(var p=n;p&&p!==document.body&&up<6;p=p.parentElement)up++;
+    var boxes=[n].concat(Array.from(n.children).slice(0,4));if(n.firstElementChild)boxes=boxes.concat(Array.from(n.firstElementChild.children).slice(0,4));
+    return boxes.some(function(b){var pos=__mcpStyle(b).position;return (pos==='fixed'||(pos==='absolute'&&up<=2))&&__mcpVisible(b);});
+  }catch(e){return false;}}
   function notice(n){if(!n||n.nodeType!==1)return false;var role=String(n.getAttribute('role')||''),cls=String(n.className||'');
-    return /^(dialog|alertdialog|alert|status)$/.test(role)||!!n.getAttribute('aria-live')||String(n.tagName).toLowerCase()==='dialog'||/toast|snackbar|notification|modal/i.test(cls);}
-  for(var j=list.length-1;j>=0;j--){var m=list[j];if(m.at<since)break;if(near(m.node))return true;
+    return popup(n)||/^(alert|status)$/.test(role)||!!n.getAttribute('aria-live')||String(n.tagName).toLowerCase()==='dialog'||/toast|snackbar|notification|modal/i.test(cls)||panel(n);}
+  for(var j=list.length-1;j>=0;j--){var m=list[j];if(m.at<since)break;if(near(m.node)||popup(m.node))return true;
     for(var k=0;k<m.added.length;k++)if(notice(m.added[k])||near(m.added[k]))return true;}
   return false;
 }
@@ -450,9 +459,15 @@ function __mcpLastNearChange(el){
   for(var j=list.length-1;j>=0;j--){var m=list[j];if(near(m.node))return m.at;for(var k=0;k<m.added.length;k++)if(near(m.added[k]))return m.at;}
   return 0;
 }
+/* A click or a key may leave this page. While the browser is on its way out, the old page is not the result. */
+function __mcpWatchLeave(s){try{var note=function(){s.leavingAt=Date.now();};window.addEventListener('beforeunload',note,{capture:true,once:true});
+  setTimeout(function(){try{window.removeEventListener('beforeunload',note,true);}catch(e){}},3000);}catch(e){}}
+function __mcpLeaving(s){return !!s.leavingAt&&Date.now()-s.leavingAt<3000;}
+/* Run after the current script has answered. A hidden tab holds timers back for up to a second; a message is not held. */
+function __mcpSoon(fn){try{var ch=new MessageChannel();ch.port1.onmessage=function(){ch.port1.close();fn();};ch.port2.postMessage(0);}catch(e){setTimeout(fn,0);}}
 function __mcpActivate(el){
   if(__mcpActivationAmbiguous(el))throw new Error('ambiguous_activation_target');
-  __mcpState().lastActivationAt=Date.now();
+  __mcpState().lastActivationAt=Date.now();__mcpWatchLeave(__mcpState());
   el=__mcpActivationTarget(el);if(!el)throw new Error('element_not_found');if(el.disabled===true||el.getAttribute('aria-disabled')==='true')throw new Error('element_disabled');__mcpScrollIntoView(el);
   var s=__mcpState(),win=__mcpOwnerWindow(el),trace={mode:'synthetic_dom',target_click_seen:false,window_click_seen:false,click_is_trusted:null,click_default_prevented:null,dispatch_canceled:[]};__mcpStartActionNetworkProbe(s,trace);
   var targetRecorder=function(ev){trace.target_click_seen=true;trace.click_is_trusted=!!ev.isTrusted;};

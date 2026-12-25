@@ -60,14 +60,37 @@ function condition(){
       }
       return false;
     }
+    if((spec.kind==='dom_stable'||spec.kind==='network_idle')&&__mcpLeaving(s))return false;
     if(spec.kind==='dom_stable')return (Date.now()-w.last_signal_at)>=spec.stable_ms;
     if(spec.kind==='network_idle'){
+      if(spec.content_settle&&contentSettled())return true;
+      if(document.readyState!=='complete'||w.network_active!==0||(Date.now()-w.last_signal_at)<spec.stable_ms)return false;
       var body='';try{body=String((document.body&&document.body.innerText)||'').trim();}catch(e){}
-      return location.href!=='about:blank'&&document.readyState==='complete'&&body.length>0&&
-        w.network_active===0&&(Date.now()-w.last_signal_at)>=spec.stable_ms;
+      return location.href!=='about:blank'&&body.length>0;
     }
   }catch(e){}
   return false;
+}
+// A page with ads, trackers or a live widget is never quiet, yet its text is there: enough text that stopped
+// changing, with no loading placeholder in view, is ready to read.
+function contentSettled(){
+  if(document.readyState==='loading'||location.href==='about:blank')return false;
+  var now=Date.now();
+  if(!w.content_at||now-w.content_at>=150){
+    var text='';try{text=String((document.body&&document.body.innerText)||'').trim();}catch(e){}
+    var mark=location.href+'|'+text.length+'|'+text.slice(0,200)+'|'+text.slice(-200);
+    if(mark!==w.content_mark){w.content_mark=mark;w.content_since=now;}
+    w.content_len=text.length;w.content_at=now;
+  }
+  var still=now-w.content_since;
+  if(w.content_len<500||still<(w.network_active===0?800:1500))return false;
+  var marks=[];
+  try{marks=document.querySelectorAll('[aria-busy="true"],.animate-pulse,[class*="skeleton"],[class*="Skeleton"],[class*="shimmer"],[class*="placeholder-glow"]');}catch(e){}
+  for(var i=0;i<marks.length&&i<200;i++){
+    var r=marks[i].getBoundingClientRect();
+    if(r.width>=8&&r.height>=8&&r.bottom>0&&r.top<innerHeight&&__mcpVisible(marks[i]))return false;
+  }
+  return true;
 }
 var settleTimer=null;
 function scheduleStable(){
@@ -81,6 +104,8 @@ function evaluate(source){
   if(condition()){finish(true,source||'event',false);return;}
   scheduleStable();
 }
+// A background Safari tab runs its timers about once a second; the host's status read checks at once instead.
+w.evaluate=evaluate;
 function signal(source){
   if(w.done)return;
   w.event_count+=1;w.last_signal_at=Date.now();evaluate(source||'event');
@@ -158,6 +183,6 @@ w.cleanup.push(function(){clearInterval(fallback);});
 var deadline=setTimeout(function(){finish(false,'timeout',true);},spec.timeout_ms);
 w.cleanup.push(function(){clearTimeout(deadline);if(settleTimer)clearTimeout(settleTimer);});
 evaluate('initial');
-if(spec.return_mode==='token')return __mcpB64(compact());
+if(spec.return_mode==='token')return __mcpB64(w.done?w.result:compact());
 return new Promise(function(resolve){w.resolve=resolve;if(w.done)resolve(__mcpB64(w.result));});
 })()

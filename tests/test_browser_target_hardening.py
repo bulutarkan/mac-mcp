@@ -100,11 +100,13 @@ class BrowserTargetHardeningTests(unittest.TestCase):
                 None, "Safari", "https://example.test/results",
                 new_tab=False, background=True, tab_handle=target_handle,
             )
-        script = osa.call_args.args[0]
+        script = osa.call_args_list[0].args[0]
         self.assertIn('every tab whose pid is "2002"', script)
         self.assertIn("set leasedTab to tab 2", script)
         self.assertNotIn("set URL of current tab", script)
         self.assertEqual(target_handle, result["tab_handle"])
+        # The new page is awaited by its place, and only a document born after the navigation answers.
+        self.assertRegex(osa.call_args_list[1].args[0], r"performance\.timeOrigin>=\d{13}\)")
         self.assertEqual("https://github.com/example/repo", after[0]["url"])
 
     def _chrome_rows(self, url: str) -> list:

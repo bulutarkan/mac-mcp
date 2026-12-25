@@ -381,6 +381,13 @@ def _raise_applescript_error(msg: str) -> None:
     raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, msg)
 
 
+# The marker is a courtesy: opening a page waits for it about a second, never longer.
+_VISUAL_CLAIM_ATTEMPTS = 6
+_VISUAL_CLAIM_FRESH_MS = 20_000
+# How long an existing Safari tab may keep its old document after it was sent elsewhere.
+_SAFARI_LEAVE_TIMEOUT_S = 8.0
+
+
 def _visual_claim_event_js(expected_url: str) -> str:
     expected = json.dumps(str(expected_url or ""))
     # The agent's short name for the overlay (#124); a chat's tabs keep the plain "Mac MCP".
@@ -391,7 +398,11 @@ def _visual_claim_event_js(expected_url: str) -> str:
         f"const expected={expected};"
         "if(document.readyState==='loading')return false;"
         "const want=new URL(expected),current=new URL(location.href);"
-        "if(want.origin!==current.origin||want.pathname!==current.pathname)return false;"
+        # A redirected page has another address, so a document that was born a moment ago counts too;
+        # an older tab that slid into this index does not.
+        "if(want.origin!==current.origin||want.pathname!==current.pathname){"
+        "if(!/^https?:$/.test(current.protocol)||!(Date.now()-performance.timeOrigin<"
+        f"{_VISUAL_CLAIM_FRESH_MS}))return false;}}"
         "const p={seq:Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,7),"
         f"claim:true,phase:'working',action:'Opened',target_kind:'Page',ttl_ms:1800{who_field}}};"
         "const raw=btoa(unescape(encodeURIComponent(JSON.stringify(p))));"
@@ -421,7 +432,7 @@ def _visual_claim_script_for_target(
         execute = f'set claimed to execute tab {int(tab_index)} of window {int(window_index)} javascript "{js_escaped}"'
     return (
         f'tell application "{b}"\n'
-        'repeat with attempt from 1 to 30\n'
+        f'repeat with attempt from 1 to {_VISUAL_CLAIM_ATTEMPTS}\n'
         'try\n'
         f'{execute}\n'
         'if claimed is true then return true\n'
@@ -807,6 +818,42 @@ def _resolve_safari_created_tab(
 _CHROME_IN_PAGE_NAV_WAIT_S = 8.0
 
 
+def _only_fragment_changes(previous_url: Optional[str], url: str) -> bool:
+    """A jump inside the same document: no new page will come."""
+    return "#" in url and str(previous_url or "").split("#", 1)[0] == url.split("#", 1)[0]
+
+
+def _safari_wait_left_document(window_index: int, tab_index: int, since_ms: int) -> Optional[str]:
+    """Wait until a navigated Safari tab holds its new document; return that document's address.
+
+    ``set URL`` returns at once, so the next read could still see the old page. Safari gives the tab a new
+    process id on the way, so it is found by its place; only a document born after since_ms counts, so the old
+    page, or another tab that slid into this place, never answers for it. None: the page did not change in time
+    (a download, a slow server), and the caller goes on as before.
+    """
+    script = f'''
+    tell application "Safari"
+        set failures to 0
+        repeat with attempt from 1 to {int(_SAFARI_LEAVE_TIMEOUT_S / 0.05)}
+            try
+                set answer to do JavaScript "(!(performance.timeOrigin>={int(since_ms)})||location.href==='about:blank')?'':('left:'+location.href)" in tab {int(tab_index)} of window {int(window_index)}
+                if answer starts with "left:" then return answer
+            on error
+                set failures to failures + 1
+                if failures > 30 then return ""
+            end try
+            delay 0.05
+        end repeat
+        return ""
+    end tell
+    '''
+    try:
+        answer = str(_run_osascript(script, timeout_s=int(_SAFARI_LEAVE_TIMEOUT_S) + 4) or "").strip()
+    except HTTPException:
+        return None
+    return answer[5:] if answer.startswith("left:http") else None
+
+
 def _chrome_navigate_in_page(
     target: browser_tabs.TabTarget, url: str, previous_url: Optional[str],
 ) -> Optional[Tuple[int, str, List[Dict[str, Any]]]]:
@@ -845,7 +892,9 @@ def browser_open_url(
     window_index: int = 1,
     tab_index: Optional[int] = None,
     tab_handle: Optional[str] = None,
+    claim_visual: bool = True,
 ) -> Dict[str, Any]:
+    """Open or navigate a tab. claim_visual=False leaves the page marker to the caller's next step."""
     b = _norm_browser(browser)
     validate_url(settings, url)
     privacy_policy.check_site(url)
@@ -891,6 +940,7 @@ def browser_open_url(
 
         with _tab_lease(b, selected_handle, window_index, tab_index, mutation=True) as target:
             previous_url = target.url
+            wait_new_document = False
             in_page = (
                 _chrome_navigate_in_page(target, url, previous_url)
                 if b == "Google Chrome" and background else None
@@ -909,6 +959,8 @@ def browser_open_url(
                     "                    end repeat"
                     if b == "Google Chrome" else "set newIndex to index of targetTab"
                 )
+                wait_new_document = b == "Safari" and not _only_fragment_changes(previous_url, url)
+                navigation_started_ms = int(time.time() * 1000)
                 script = f'''
             tell application "{b}"
                 {activate_line}
@@ -957,6 +1009,12 @@ def browser_open_url(
             if b == "Safari":
                 row = browser_tabs.rebind_safari_handle(target.tab_handle, row)
                 browser_tabs.expect_safari_navigation(target.tab_handle, expected_url=url)
+                if wait_new_document:
+                    landed = _safari_wait_left_document(
+                        int(row.get("window_index") or target.window_index), resolved_index, navigation_started_ms,
+                    )
+                    if landed:
+                        row = {**row, "url": landed}
             elif returned_native and returned_native != "0" and str(row.get("native_id") or "") != target.native_id:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
@@ -965,7 +1023,7 @@ def browser_open_url(
             observed_url = _validate_observed_navigation(
                 settings, b, url, row, new_tab=False, previous_url=previous_url,
             )
-            visual_claimed = _claim_tab_visual(
+            visual_claimed = claim_visual and _claim_tab_visual(
                 b, int(row.get("window_index") or target.window_index),
                 resolved_index, observed_url, target.tab_handle,
             )
@@ -1043,7 +1101,7 @@ def browser_open_url(
         observed_url = _validate_observed_navigation(
             settings, b, url, created, new_tab=True,
         )
-        visual_claimed = _claim_tab_visual(
+        visual_claimed = claim_visual and _claim_tab_visual(
             b, created_window, opened_index, observed_url, handle,
         )
         return {
@@ -1066,7 +1124,7 @@ def browser_open_url(
             observed_url = _validate_observed_navigation(settings, b, url, created, new_tab=True)
             handle = str(created.get("tab_handle") or "") or None
             lease = browser_tabs.claim_created_tab(b, handle) if handle else None
-            visual_claimed = _claim_tab_visual(
+            visual_claimed = claim_visual and _claim_tab_visual(
                 b, int(created.get("window_index") or 1),
                 opened_index, observed_url, handle,
             )
@@ -1085,7 +1143,7 @@ def browser_open_url(
             observed_url = _validate_observed_navigation(settings, b, url, created, new_tab=True)
             handle = str(created.get("tab_handle") or "") or None
             lease = browser_tabs.claim_created_tab(b, handle) if handle else None
-            visual_claimed = _claim_tab_visual(
+            visual_claimed = claim_visual and _claim_tab_visual(
                 b, int(created.get("window_index") or 1),
                 opened_index, observed_url, handle,
             )
@@ -1127,7 +1185,7 @@ def browser_open_url(
     observed_url = _validate_observed_navigation(settings, b, url, created, new_tab=True)
     handle = created.get("tab_handle") if created else None
     lease = browser_tabs.claim_created_tab(b, handle) if handle else None
-    visual_claimed = _claim_tab_visual(
+    visual_claimed = claim_visual and _claim_tab_visual(
         b, int(created.get("window_index") or created_window),
         opened_index, observed_url, handle,
     )

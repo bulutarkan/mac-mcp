@@ -28,7 +28,28 @@ if(end<total){
 var headings=[];
 try{var hs=document.querySelectorAll('h1,h2,h3');for(var h=0;h<hs.length&&headings.length<40;h++){var ht=String(hs[h].innerText||'').replace(/\s+/g,' ').trim();if(ht)headings.push(ht.slice(0,200));}}catch(e){}
 var piece=text.slice(offset,end);
+/* Where this page leads: enough to click on from here instead of opening an address in another tab. */
+function readLinks(){
+  var body=[],around=[],seen=Object.create(null),nodes=document.querySelectorAll('a[href],button,[role=button],[role=tab]');
+  for(var n=0;n<nodes.length&&n<1500&&body.length<60;n++){
+    var el=nodes[n];if(el.closest('#mac-mcp-visual-companion-root')||!el.getClientRects().length||el.disabled)continue;
+    var name=String(el.innerText||el.getAttribute('aria-label')||'').replace(/\s+/g,' ').trim().slice(0,60);
+    if(name.length<2||/^\[[^\]]{1,3}\]$/.test(name))continue;
+    var href=el.tagName==='A'?String(el.getAttribute('href')||''):'',row=name+' [button]';
+    if(href){
+      var u;try{u=new URL(href,location.href);}catch(e){continue;}
+      if(!/^https?:$/.test(u.protocol)||(u.pathname===location.pathname&&u.search===location.search&&u.origin===location.origin))continue;
+      row=name+' -> '+(u.origin===location.origin?'':u.origin)+u.pathname.slice(0,90)+(u.search.length<=40?u.search:'');
+    }
+    if(seen[row])continue;seen[row]=1;
+    (el.closest('main,article,[role=main]')&&!el.closest('nav')?body:around).push(row);
+  }
+  var picked=body.slice(0,Math.max(12,18-around.length)).concat(around).slice(0,18),kept=[],size=0;
+  for(var k=0;k<picked.length&&size+picked[k].length<=900;k++){kept.push(picked[k]);size+=picked[k].length;}
+  return kept;
+}
+var links=[];if(opts.links&&offset===0)try{links=readLinks();}catch(e){}
 return __mcpB64({ok:true,type:'read',url:location.href,title:document.title,text:piece,offset:offset,
   returned_chars:piece.length,total_chars:total,next_offset:end<total?end:null,complete:end>=total,
-  headings:headings,coverage:'rendered_page_text'});
+  headings:headings,links:links.length?links:undefined,coverage:'rendered_page_text'});
 })()

@@ -3432,7 +3432,7 @@
                           "type": "string"
                         },
                         "element_id": {
-                          "description": "From observe/find; or use query/role/text_match",
+                          "description": "From observe/find; or use query/role/selector",
                           "type": "string"
                         },
                         "query": {
@@ -3523,6 +3523,7 @@
                           "type": "string"
                         },
                         "selector": {
+                          "description": "CSS",
                           "type": "string"
                         },
                         "timeout_s": {
@@ -3779,7 +3780,7 @@
       "post": {
         "operationId": "browser_do",
         "summary": "browser_do",
-        "description": "One-shot browser workflow in one call: open a URL (or reuse tab_handle) -> wait -> optional actions -> extract -> optional close_after. To read a whole page use actions=[{type:'read'}]: all of its text in one call (content that loads on scroll included), under read with total_chars; continue a longe",
+        "description": "One-shot browser workflow in one call: open a URL -> wait -> optional actions -> extract -> optional close_after. To go to another page of a site you already have open, click its link there, or pass url with that tab_handle: it loads in the same tab. url alone opens a new tab. Actions may click thro",
         "requestBody": {
           "required": true,
           "content": {
@@ -3854,9 +3855,16 @@
                     "title": "Actions"
                   },
                   "new_tab": {
-                    "default": true,
-                    "title": "New Tab",
-                    "type": "boolean"
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "title": "New Tab"
                   },
                   "background": {
                     "default": true,

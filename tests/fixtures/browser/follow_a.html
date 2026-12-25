@@ -1,0 +1,10 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Follow A</title></head><body>
+<nav><a href="follow_b.html">Guide</a> <a href="#here">Same page</a> <a href="https://other.test/x?q=1">Elsewhere</a></nav>
+<main><h1>Start page</h1><p>Some words on the first page.</p><a href="follow_b.html">[14]</a>
+<button id="more" type="button">More options</button></main>
+<script>
+// A menu drawn at the end of the page, away from its button, after a short load.
+document.getElementById('more').onclick=function(){setTimeout(function(){
+  var m=document.createElement('div');m.setAttribute('role','menu');m.style.cssText='position:absolute;top:60px;left:400px';
+  m.innerHTML='<button role="menuitem">Rename</button>';document.body.appendChild(m);},250);};
+</script></body></html>

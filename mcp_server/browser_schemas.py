@@ -126,7 +126,7 @@ ACTION_ITEM_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
         "type": {"type": "string", "enum": list(_ACT_TYPES)},
-        "element_id": _str("From observe/find; or use query/role/text_match"),
+        "element_id": _str("From observe/find; or use query/role/selector"),
         "query": _str("Target words, e.g. 'Continue'"),
         "role": _str("ARIA role, e.g. button, link, textbox, combobox."),
         "text_match": _str("Visible text the target contains."),
@@ -149,7 +149,7 @@ ACTION_ITEM_SCHEMA: Dict[str, Any] = {
         "y": {"type": "number"},
         "for": _str("wait: selector (default), text, element_removed, url_change, network_idle, dom_stable, new_tab. Omit it (and any target) to pause for wait_s."),
         "url_contains": _str("wait for=new_tab: URL filter."),
-        "selector": {"type": "string"},
+        "selector": _str("CSS"),
         "timeout_s": {"type": "number", "minimum": 0},
         "wait_s": {"type": "number", "minimum": 0},
         "required": {"type": "boolean"},

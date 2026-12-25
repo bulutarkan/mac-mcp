@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import json
 import unittest
 from unittest.mock import MagicMock, patch
@@ -176,14 +177,16 @@ class BrowserElementReadinessTests(unittest.TestCase):
             "dom_revision": 6, "value": "", "text": "", "checked": False, "modal_fingerprint": "",
         }
         with patch("mcp_server.tools_browser_agent._wait_for_element_readiness", return_value={"ready": True, "stable_for_ms": 500, "_js_calls": 1}), \
-             patch("mcp_server.tools_browser_agent._run_json_js", side_effect=[batch_result, unrelated_mutation]), \
-             patch("mcp_server.tools_browser_agent.time.perf_counter", side_effect=[0.0, 0.01, 0.20]), \
+             patch("mcp_server.tools_browser_agent._run_json_js", side_effect=[batch_result] + [unrelated_mutation] * 60) as run_js, \
+             patch("mcp_server.tools_browser_agent.time.perf_counter", side_effect=itertools.count(0.0, 0.05)), \
              patch("mcp_server.tools_browser_agent.cancellable_sleep"):
             result = _verified_dom_action(
                 MagicMock(), "Safari", {"type": "click", "element_id": "e_1", "verify_timeout_s": 0.1}, None, 1, 1, "tab-a"
             )
         self.assertFalse(result["ok"])
         self.assertEqual("ACTION_NO_EFFECT", result["reason_code"])
+        # A changing page gets one short extension, not an endless wait.
+        self.assertLess(run_js.call_count, 25)
 
     def test_async_modal_state_change_is_accepted_without_second_activation(self) -> None:
         batch_result = {

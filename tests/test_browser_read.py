@@ -119,7 +119,8 @@ class ReadActionTests(unittest.TestCase):
         factors = self.step_factors(busy_total=0)
         self.assertLessEqual(factors[0], 1.0, "it starts one screen at a time")
         self.assertGreater(max(factors), 2.0, "it speeds up once nothing loads")
-        self.assertLessEqual(max(factors), 4.0)
+        self.assertLessEqual(factors[4], 4.0, "a few quiet steps are not yet proof of a finished page")
+        self.assertLessEqual(max(factors), 32.0)
 
     def scripted(self, steps, action=None):
         """Scroll replies from a script: each item is (height, at_end, busy); 'check' replies repeat the last one

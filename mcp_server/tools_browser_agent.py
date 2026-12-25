@@ -210,6 +210,10 @@ _ELEMENT_READINESS_TIMEOUT_S = 0.8
 _ELEMENT_READINESS_POLL_S = 0.06
 _ELEMENT_READINESS_STABLE_MS = 300
 _ACTION_VERIFY_TIMEOUT_S = 0.55
+# Extra time for an effect when the page is changing but nothing yet shows it is this action's.
+_ACTION_LATE_EFFECT_S = 0.6
+# How long a clicked link that already did something may still take to change the address (one-page apps).
+_LINK_FOLLOW_S = 1.2
 _ACTION_VERIFY_POLL_S = 0.07
 _TYPE_VERIFY_TIMEOUT_S = 1.0
 # How long a rich editor gets to re-render before typed text is read again (#205).
@@ -348,13 +352,17 @@ def _ensure_visual_companion(
     window_index: int = 1,
     tab_index: Optional[int] = None,
     tab_handle: Optional[str] = None,
+    *,
+    force: bool = False,
 ) -> bool:
-    """Ensure the optional Visual Companion exists once per live tab document."""
+    """Ensure the optional Visual Companion exists once per live tab document.
+
+    force looks at the page itself: after a navigation the remembered URL may be the old one."""
     if current_frame_scope():
         return False  # the companion overlay belongs to the top-level page, not a child frame
     b = _norm_browser(browser)
     known = browser_tabs.registry_snapshot().get(str(tab_handle or "")) if tab_handle else None
-    if known:
+    if known and not force:
         # A companion confirmed moments ago for this exact document needs no tab scan.
         known_key = (b, str(known.get("native_id") or tab_handle), str(known.get("url") or ""))
         with _VISUAL_ENSURE_LOCK:
@@ -367,7 +375,7 @@ def _ensure_visual_companion(
             now = time.monotonic()
             with _VISUAL_ENSURE_LOCK:
                 last = _VISUAL_ENSURE_CACHE.get(key, 0.0)
-            if last and now - last < _VISUAL_ENSURE_TTL_S:
+            if last and not force and now - last < _VISUAL_ENSURE_TTL_S:
                 return True
             probe = _execute_js_for_target(
                 b, "window.__macMcpVisualCompanionLoaded ? '1' : '0'", target, timeout_s=8,
@@ -2208,13 +2216,15 @@ def _select_action(
     return missed
 
 
-def _changes_js(observation_id: Optional[str]) -> str:
+def _changes_js(observation_id: Optional[str], new_page: bool = False) -> str:
     """What the batch changed, relative to the observation it acted on (or the previous act).
 
     Returns the light state (url/title/dom_revision) plus: url/title changes,
     actionable elements that appeared (with ids usable in the next act),
     how many disappeared, visible alert/validation messages, and an open
     modal. It replaces the final light-state read, so it costs no extra call.
+    new_page: the batch moved to another page, where nothing was seen before: its headings and first
+    controls (main content first) are listed, so the caller can go on without an observe.
     """
     obs = json.dumps(str(observation_id or ""))
     return f'''(function(){{
@@ -2240,6 +2250,19 @@ if(base){{
     appeared:appeared.slice(0,15).map(function(x){{var e=x.el;return {{element_id:x.id,tag:e.tagName.toLowerCase(),role:__mcpRole(e)||undefined,
       text:__mcpText(e).slice(0,80)||String(e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.name||'').slice(0,80)||undefined}};}}),
     disappeared_count:(base.ids||[]).filter(function(id){{return !seen[id];}}).length}};
+}}
+if({'true' if new_page else 'false'}){{
+  var heads=[];__mcpQueryAll('h1,h2,h3').forEach(function(h){{if(heads.length>=8)return;var ht=__mcpText(h).slice(0,100);if(ht&&heads.indexOf(ht)<0)heads.push(ht);}});
+  if(!base){{
+    var rank=function(e){{return e.closest&&e.closest('main,article,[role=main]')&&!e.closest('nav')?0:(e.closest&&e.closest('header,footer,nav')?2:1);}};
+    var told=Object.create(null);
+    var named=now.map(function(x){{var e=x.el;return {{r:rank(e),id:x.id,k:__mcpRole(e)||e.tagName.toLowerCase(),t:__mcpText(e).slice(0,60)||String(e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.name||'').slice(0,60)}};}})
+      .filter(function(x){{var row=x.k+' '+x.t;if(!x.t||/^\\[[^\\]]{{1,3}}\\]$/.test(x.t)||told[row])return false;told[row]=1;return true;}});
+    named.sort(function(x,y){{return x.r-y.r;}});
+    out.changes={{baseline:'new_page',control_count:now.length,
+      controls:named.slice(0,20).map(function(x){{return x.id+' '+x.k+' '+x.t;}})}};
+  }}
+  if(heads.length)out.changes.headings=heads;
 }}
 var alerts=[];
 __mcpQueryAll('[role=alert],[role=alertdialog],[aria-live=assertive],[aria-live=polite],.error,.invalid-feedback,.field-error,.alert').forEach(function(n){{
@@ -2336,12 +2359,12 @@ def _element_effect_state_js(element_id: str) -> str:
 {_browser_state_bootstrap()}
 function __mcpB64(obj){{return btoa(unescape(encodeURIComponent(JSON.stringify(obj))));}}
 var s=__mcpState(),el=__mcpRecoverElement({eid},s);
-if(!el) return __mcpB64({{ok:true,connected:false,related_mutation:null,url:location.href,title:document.title,dom_revision:s.mutationRevision,modal_fingerprint:__mcpModalEffectFingerprint(),activation_network_count:Number(s.lastActivationTrace&&s.lastActivationTrace.network_count||0),activation_trace:s.lastActivationTrace||null}});
+if(!el) return __mcpB64({{ok:true,connected:false,related_mutation:null,url:location.href,title:document.title,leaving:__mcpLeaving(s),dom_revision:s.mutationRevision,modal_fingerprint:__mcpModalEffectFingerprint(),activation_network_count:Number(s.lastActivationTrace&&s.lastActivationTrace.network_count||0),activation_trace:s.lastActivationTrace||null}});
 var tag=String(el.tagName||'').toLowerCase(),role=__mcpRole(el),value='',text='';
 try{{value=('value' in el)?__mcpSafeValue(el):'';}}catch(e){{}}
 try{{if(!value&&(el.isContentEditable||role==='textbox'||role==='searchbox'))text=String(el.textContent||'');}}catch(e){{}}
 var focused=false;try{{focused=!!(el.ownerDocument&&el.ownerDocument.activeElement===el);}}catch(e){{}}
-return __mcpB64({{ok:true,connected:!!el.isConnected,related_mutation:__mcpRelatedMutation(el,Number(s.lastActivationAt||0)),url:location.href,title:document.title,dom_revision:s.mutationRevision,tag:tag,role:role,value:value,text:text,
+return __mcpB64({{ok:true,connected:!!el.isConnected,related_mutation:__mcpRelatedMutation(el,Number(s.lastActivationAt||0)),url:location.href,title:document.title,leaving:__mcpLeaving(s),dom_revision:s.mutationRevision,tag:tag,role:role,value:value,text:text,
 checked:typeof el.checked==='boolean'?!!el.checked:null,aria_expanded:el.getAttribute('aria-expanded'),aria_selected:el.getAttribute('aria-selected'),aria_pressed:el.getAttribute('aria-pressed'),aria_checked:el.getAttribute('aria-checked'),class_name:String(el.className||''),focused:focused,modal_fingerprint:__mcpModalEffectFingerprint(),activation_network_count:Number(s.lastActivationTrace&&s.lastActivationTrace.network_count||0),activation_trace:s.lastActivationTrace||null}});
 }})()'''
 
@@ -2438,7 +2461,7 @@ if(eid){{el=__mcpRecoverElement(eid,s);if(!el)return __mcpB64({{ok:false,error:'
 else{{el=document.activeElement;while(el&&el.shadowRoot&&el.shadowRoot.activeElement)el=el.shadowRoot.activeElement;}}
 if(!el||el===document.body||el===document.documentElement)return __mcpB64({{ok:false,error:'no_focused_element',reason_code:'DOM_KEY_TARGET_REQUIRED',observe_again:true}});
 __mcpFlushMutations(s);__mcpStartMutationWatch(s,3000);
-var before=__mcpEffectState(el),revision=s.mutationRevision,url=location.href,title=document.title;s.lastActivationAt=Date.now();
+var before=__mcpEffectState(el),revision=s.mutationRevision,url=location.href,title=document.title;s.lastActivationAt=Date.now();__mcpWatchLeave(s);
 try{{if(el.ownerDocument.activeElement!==el)el.focus({{preventScroll:true}});}}catch(e){{}}
 var win=__mcpOwnerWindow(el);
 function make(type){{
@@ -2525,10 +2548,14 @@ def _dom_key_action(
                 result.update(_OUTCOME_UNKNOWN)
                 break
             if moved:
-                result.update({"effect_observed": True, "verification": "async_navigation"})
+                result.update({"effect_observed": True, "verification": "async_navigation", "_moved": True})
                 break
             continue
-        if _effect_changed(before, post):
+        if post.get("leaving") or (post.get("url") and before.get("url") and post.get("url") != before.get("url")):
+            result["_moved"] = True
+        if post.get("leaving"):
+            result.update({"effect_observed": True, "verification": "navigation_started"})
+        elif _effect_changed(before, post):
             result.update({"effect_observed": True, "verification": "state_changed"})
         elif (before_revision is not None and post.get("dom_revision") != before_revision
               and post.get("related_mutation") is not False):
@@ -2541,6 +2568,8 @@ def _dom_key_action(
             "effect_observed": True,
             "verification": "form_submitted" if result["form_submitted"] else "keydown_handled_by_page",
         })
+    if result["form_submitted"]:
+        result["_moved"] = True  # the answer to the form is still on its way
     if not result["effect_observed"] and not result.get("outcome_unknown"):
         result.update({
             "ok": False, "error": "action_no_effect", "reason_code": "ACTION_NO_EFFECT",
@@ -2926,7 +2955,8 @@ def _verified_dom_action(
     # A real click is emitted only once. Verification is read-only and bounded so a
     # delayed SPA commit can be observed without risking a duplicate destructive action.
     verify_started = _phase_clock()
-    if result.get("ok") and typ in {"click", "double_click"} and not result.get("effect_observed"):
+    leads_away = bool(result.pop("_leads_away", False))
+    if result.get("ok") and typ in {"click", "double_click"} and (leads_away or not result.get("effect_observed")):
         deadline = time.perf_counter() + max(
             0.1,
             min(float(action.get("verify_timeout_s", _ACTION_VERIFY_TIMEOUT_S)), 2.0),
@@ -2935,7 +2965,18 @@ def _verified_dom_action(
             0.03,
             min(float(action.get("verify_poll_ms", _ACTION_VERIFY_POLL_S * 1000)) / 1000.0, 0.25),
         )
-        while time.perf_counter() < deadline:
+        extended = False
+        revision_moved = False
+        follow_deadline = time.perf_counter() + _LINK_FOLLOW_S if leads_away and result.get("effect_observed") else None
+        while True:
+            if follow_deadline is not None:
+                deadline, extended = follow_deadline, True
+            if time.perf_counter() >= deadline:
+                if extended or not revision_moved:
+                    break
+                # The page is changing, so its answer may still be on the way (a menu whose items load first).
+                extended = True
+                deadline += _ACTION_LATE_EFFECT_S
             cancellable_sleep(poll_s)
             try:
                 post = _run_json_js(
@@ -2951,6 +2992,11 @@ def _verified_dom_action(
                     elif post_trace.get("target_click_seen") or post_trace.get("window_click_seen"):
                         result["input_trust"] = "untrusted"
                 network_progressed = int(post.get("activation_network_count") or 0) > int(normalized_before_state.get("activation_network_count") or 0)
+                if post.get("leaving"):
+                    # The browser is already on its way to the next page.
+                    result.update({"effect_observed": True, "verification": "navigation_started", "_moved": True})
+                    result.pop("observe_again", None)
+                    break
                 progressed = (
                     _effect_changed(normalized_before_state, post)
                     or (before_url is not None and post.get("url") != before_url)
@@ -2974,7 +3020,15 @@ def _verified_dom_action(
                     )
                     result.pop("observe_again", None)
                     compact_state = post
-                    break
+                    if (
+                        not leads_away or post.get("url") != before_url
+                        or any(post.get(key) != normalized_before_state.get(key)
+                               for key in ("modal_fingerprint", "aria_expanded", "aria_selected"))
+                    ):
+                        break
+                    if follow_deadline is None:
+                        # A link inside a one-page app changes the address a moment after its first requests.
+                        follow_deadline = time.perf_counter() + _LINK_FOLLOW_S
             except HTTPException:
                 # Navigation can drop the old document while the click takes effect, but so can a lost
                 # bridge or a timeout: only another URL afterwards counts as the click's effect (#391).
@@ -2986,6 +3040,7 @@ def _verified_dom_action(
                 if moved:
                     result["effect_observed"] = True
                     result["verification"] = "async_navigation"
+                    result["_moved"] = True
                     result.pop("observe_again", None)
                     break
                 continue
@@ -3077,6 +3132,10 @@ def _verified_dom_action(
     result["_js_calls"] = js_calls
     if isinstance(compact_state, dict):
         result["_compact_state"] = compact_state
+        if typ in {"click", "double_click"} and before_url and compact_state.get("url") not in (None, before_url):
+            result["_moved"] = True
+    if leads_away and result.get("_moved"):
+        result["_moved"] = "link"
     return result
 
 
@@ -3132,6 +3191,7 @@ def _event_wait_js(
         "stable_ms": stable_ms,
         "fallback_ms": 750,
         "return_mode": "token" if return_mode == "token" else "promise",
+        "content_settle": bool(action.get("content_settle")),
     }
     return _fill_js(_browser_js("event_wait.js"), {
         "__BOOTSTRAP__": _browser_state_bootstrap(),
@@ -3146,6 +3206,7 @@ def _event_wait_status_js(token: str) -> str:
 function __mcpB64(obj){{return btoa(unescape(encodeURIComponent(JSON.stringify(obj))));}}
 var s=__mcpState(),w=s.eventWaiters&&s.eventWaiters[{tok}];
 if(!w)return __mcpB64({{ok:false,error:'event_waiter_missing',wait_token:{tok}}});
+if(!w.done&&typeof w.evaluate==='function'){{try{{w.evaluate('status_read');}}catch(e){{}}}}
 if(w.done)return __mcpB64(w.result);
 return __mcpB64({{ok:true,type:'wait',pending:true,matched:false,wait_token:{tok},
   wait_strategy:'event_driven',url:location.href,title:document.title,dom_revision:s.mutationRevision,
@@ -3745,6 +3806,8 @@ def _scan_action(
 
 _READ_DEFAULT_CHARS = 40_000
 _READ_MAX_CHARS = 100_000
+_READ_PLACEHOLDER_WAIT_S = 4.0
+_READ_STUCK_PLACEHOLDER_WAIT_S = 0.5
 
 
 def _read_scroll_js(options: Dict[str, Any]) -> str:
@@ -3778,14 +3841,28 @@ def _read_action(
         origin, height, steps, settled, stopped = first.get("top", 0), int(first.get("height") or 0), 0, 0, "end_of_page"
         waited, still_loading = 0, int(first.get("busy_total", first.get("busy")) or 0)
         quiet = 0  # steps in a row where the page neither grew nor showed a loading placeholder
-        while True:
+        ever_grew = False
+        # Placeholders that stayed through a full wait: the page does not finish them for us.
+        stuck, patience_s = 0, _READ_PLACEHOLDER_WAIT_S
+        whole_page_in_view = bool(first.get("at_end")) and not still_loading
+        if whole_page_in_view and not action.get("_settled"):
+            # Nothing to scroll; one short look tells whether more is still arriving.
+            cancellable_sleep(0.25)
+            look = _run_json_js(settings, browser, _read_scroll_js({"phase": "check"}),
+                                window_index, tab_index, tab_handle)
+            js_calls += 1
+            still_loading = int(look.get("busy_total", look.get("busy")) or 0)
+            whole_page_in_view = not still_loading and int(look.get("height") or 0) <= height
+        while not whole_page_in_view:
             cancellation_checkpoint()
             if time.perf_counter() - started >= timeout_s:
                 stopped = "time_budget"
                 break
             # One screen per step while anything may still load, so a section that loads when it comes
-            # into view is never jumped over; across a page where nothing loads, up to four screens.
-            factor = 0.95 if still_loading else min(4.0, 0.95 * 2 ** (quiet // 2))
+            # into view is never jumped over; across a page where nothing loads, up to four screens,
+            # and more on a very long page that stayed quiet for a dozen screens.
+            loading = still_loading and still_loading != stuck
+            factor = 0.95 if loading else min(4.0 if quiet < 6 else 32.0, 0.95 * 2 ** (quiet // 2))
             step = _run_json_js(settings, browser, _read_scroll_js({"phase": "step", "factor": factor}),
                                 window_index, tab_index, tab_handle)
             js_calls += 1
@@ -3795,7 +3872,8 @@ def _read_action(
                 break
             # A skeleton on screen is content still arriving: stay until it is replaced (4 s at most).
             waiting_since = time.perf_counter()
-            while (step.get("busy") and time.perf_counter() - waiting_since < 4.0
+            total_before = int(step.get("busy_total", step.get("busy")) or 0)
+            while (step.get("busy") and time.perf_counter() - waiting_since < patience_s
                    and time.perf_counter() - started < timeout_s):
                 cancellable_sleep(0.25)
                 step = _run_json_js(settings, browser, _read_scroll_js({"phase": "check"}),
@@ -3804,21 +3882,29 @@ def _read_action(
                 waited += 1
             still_loading = int(step.get("busy_total", step.get("busy")) or 0)
             grew = int(step.get("height") or 0) > height
+            ever_grew = ever_grew or grew
             height = max(height, int(step.get("height") or 0))
-            quiet = 0 if grew or still_loading else quiet + 1
+            if (step.get("busy") and still_loading >= total_before and not grew
+                    and time.perf_counter() - waiting_since >= patience_s):
+                stuck, patience_s = still_loading, _READ_STUCK_PLACEHOLDER_WAIT_S
+            elif still_loading < stuck:
+                stuck, patience_s = 0, _READ_PLACEHOLDER_WAIT_S
+            quiet = 0 if grew or (still_loading and still_loading != stuck) else quiet + 1
             if step.get("at_end"):
                 # At the bottom: wait for a loader; done once the page stops growing.
                 settled = 0 if grew else settled + 1
                 if settled >= 2:
                     break
-                cancellable_sleep(0.4)
-        _run_json_js(settings, browser, _read_scroll_js({"phase": "restore", "top": origin}),
-                     window_index, tab_index, tab_handle)
-        js_calls += 1
+                cancellable_sleep(0.4 if ever_grew else 0.2)
+        if steps:
+            _run_json_js(settings, browser, _read_scroll_js({"phase": "restore", "top": origin}),
+                         window_index, tab_index, tab_handle)
+            js_calls += 1
         # still_loading > 0: placeholders were left on the page, so part of it may not be in the text.
         loaded = {"steps": steps, "height": height, "stopped": stopped, "waits": waited,
                   "still_loading": still_loading, "duration_ms": int((time.perf_counter() - started) * 1000)}
-    out = _run_json_js(settings, browser, _read_text_js({"offset": offset, "max_chars": max_chars}),
+    out = _run_json_js(settings, browser, _read_text_js({"offset": offset, "max_chars": max_chars,
+                                                         "links": action.get("links", True) is not False}),
                        window_index, tab_index, tab_handle)
     js_calls += 1
     out.setdefault("type", "read")
@@ -4247,6 +4333,13 @@ def _wait_action_polling(
     return {"ok": True, "type": "wait", "for": kind, "matched": False, "timed_out": True, "duration_ms": int((time.perf_counter()-started)*1000), "_js_calls": js_calls}
 
 
+_WAIT_STATUS_POLL_MS = 200
+# Waits that a page still being loaded ends.
+_PAGE_WAITS = frozenset({"network_idle", "dom_stable", "url_change"})
+# How long a batch waits for the page its own click or key opened.
+_FOLLOW_PAGE_WAIT_S = 4.0
+
+
 def _wait_kind(action: Dict[str, Any]) -> str:
     return str(action.get("for") or action.get("condition") or "selector").lower().strip()
 
@@ -4379,22 +4472,34 @@ def _wait_action(
                 "Safari event waiter did not return a wait token.",
             )
         js_calls = 1
+        if installed.get("pending") is False and "matched" in installed:
+            return _event_wait_result(installed, js_calls=js_calls, started=started)
         status_poll_s = max(
-            0.25,
-            min(float(action.get("event_status_poll_ms", 500)) / 1000.0, 1.0),
+            0.15,
+            min(float(action.get("event_status_poll_ms", _WAIT_STATUS_POLL_MS)) / 1000.0, 1.0),
         )
         deadline = started + timeout_s + 0.25
+        # The condition was just checked in the page; asking again at once cannot tell anything new.
         while time.perf_counter() < deadline:
             cancellation_checkpoint()
-            if js_calls > 1:
-                cancellable_sleep(
-                    min(status_poll_s, max(0.0, deadline - time.perf_counter()))
-                )
+            cancellable_sleep(min(status_poll_s, max(0.0, deadline - time.perf_counter())))
             result = _run_json_js(
                 settings, browser, _event_wait_status_js(token),
                 window_index, tab_index, tab_handle,
             )
             js_calls += 1
+            if result.get("error") == "event_waiter_missing":
+                # The page was replaced while waiting (a redirect, a link still loading): the wait goes on there.
+                remaining = started + timeout_s - time.perf_counter()
+                if remaining <= 0.1:
+                    break
+                result = _run_json_js(
+                    settings, browser,
+                    _event_wait_js(action, initial_url, remaining, return_mode="token"),
+                    window_index, tab_index, tab_handle,
+                )
+                js_calls += 1
+                token = str(result.get("wait_token") or token)
             if not result.get("pending"):
                 return _event_wait_result(result, js_calls=js_calls, started=started)
         return _event_wait_result(
@@ -4555,13 +4660,75 @@ _KNOWN_FAILURE_ERRORS = frozenset({
     "trusted_input_not_supported_for_action", "post_field_not_found", "post_field_ambiguous",
     "post_field_outside_item", "post_submit_not_found", "post_submit_ambiguous", "chrome_debugger_blocked",
     "stale_target_ambiguous", "choice_not_kept", "value_not_kept", "option_ambiguous",
-    "ambiguous_activation_target",
+    "ambiguous_activation_target", "selector_ambiguous", "selector_invalid",
 })
 _LOCATOR_KEYS = ("query", "target", "role", "text_match", "target_text")
+# The actions whose selector names the element to act on. For wait, scan, extract and autocomplete_many it
+# means what to wait for or read.
+_SELECTOR_TARGET_TYPES = frozenset({
+    "click", "double_click", "type", "type_text", "paste", "select", "scroll", "focus", "hover", "drag",
+    "key", "keyboard", "shortcut",
+})
+_SELECTOR_TEXT_RE = re.compile(r"""^(.*?):(?:has-text|contains|text|text-is)\(\s*(["']?)(.*?)\2\s*\)$""", re.S)
+_SELECTOR_WORDS_RE = re.compile(r"""=\s*["']([^"']+)["']""")
+
+
+def _target_selector(action: Dict[str, Any]) -> str:
+    if str(action.get("type") or "") not in _SELECTOR_TARGET_TYPES:
+        return ""
+    return str(action.get("selector") or "").strip()
 
 
 def _has_locator(action: Dict[str, Any]) -> bool:
-    return any(action.get(key) for key in _LOCATOR_KEYS)
+    return any(action.get(key) for key in _LOCATOR_KEYS) or bool(_target_selector(action))
+
+
+def _split_text_selector(selector: str) -> Tuple[str, str]:
+    """A selector as CSS and the text its target must show: agents also write text=Docs and a:has-text("Docs")."""
+    if selector.lower().startswith("text="):
+        return "a,button,[role],input,label,summary", selector[5:].strip().strip("\"'")
+    found = _SELECTOR_TEXT_RE.match(selector)
+    if found and "," not in found.group(1):
+        return found.group(1).strip() or "*", found.group(3).strip()
+    return selector, ""
+
+
+def _selector_target_js(css: str, text: str) -> str:
+    """The elements a caller's selector names, best first: rendered ones, and the one with this text.
+
+    A look-alike further down the page counts as a match too, so a selector is never taken as unique only
+    because the other element is off screen. Of several links to one address, one a click can reach goes
+    first: a page often repeats a link in a closed menu.
+    """
+    return f"""(function(){{
+{_browser_state_bootstrap()}
+function b64(o){{return btoa(unescape(encodeURIComponent(JSON.stringify(o))));}}
+var css={json.dumps(css)},s=__mcpState();
+var clean=function(v){{return String(v||'').replace(/\\s+/g,' ').trim();}},text=clean({json.dumps(text)}).toLowerCase();
+try{{document.createDocumentFragment().querySelector(css);}}catch(e){{return b64({{ok:false,error:'selector_invalid'}});}}
+var all=__mcpQueryAll(css);
+// a[href='/docs'] also means a link the page wrote with its full address: read lists addresses in the short form.
+var by=all.length?null:css.match(/^([^,]*)\\[href=(["']?)([^"'\\]]+)\\2\\]$/);
+if(by)try{{var want=new URL(by[3],location.href).href;
+  all=__mcpQueryAll(by[1]+'[href]').filter(function(el){{return String(el.href||'')===want;}});}}catch(e){{}}
+var rendered=function(el){{try{{var st=__mcpStyle(el),r=__mcpTopRect(el);
+  return st.display!=='none'&&st.visibility!=='hidden'&&parseFloat(st.opacity||'1')!==0&&!__mcpHiddenByOpacity(el)&&r.width>=1&&r.height>=1&&r.right+scrollX>0&&r.bottom+scrollY>0;}}catch(e){{return false;}}}};
+var cutOff=function(el){{var r=el.getBoundingClientRect(),p=el.parentElement;for(;p&&p!==document.body&&p!==document.documentElement;p=p.parentElement){{
+  var o=__mcpStyle(p);if(o.overflowX==='visible'&&o.overflowY==='visible')continue;var b=p.getBoundingClientRect();
+  if(b.width<2||b.height<2||r.bottom<=b.top||r.top>=b.bottom||r.right<=b.left||r.left>=b.right)return true;}}return false;}};
+var reach=function(el){{var rd=__mcpElementReadinessOnce(el,'click',0);return rd.ready?0:(rd.reason_code==='ELEMENT_OFFSCREEN'&&!cutOff(el)?1:2);}};
+var seen=all.filter(rendered),els=seen.length?seen:all;
+var label=function(el){{return clean(__mcpText(el)).toLowerCase();}};
+if(text){{var exact=els.filter(function(el){{return label(el)===text;}});
+  els=exact.length?exact:els.filter(function(el){{return label(el).indexOf(text)>=0;}});
+  els=els.filter(function(el){{return !els.some(function(o){{return o!==el&&el.contains(o);}});}});}}
+var href=function(el){{return String(el.tagName).toLowerCase()==='a'&&el.href?String(el.href):'';}};
+var first=els.length?href(els[0]):'',same=!!first&&els.every(function(el){{return href(el)===first;}});
+if(same&&els.length>1)els=els.slice(0,40).map(function(el,i){{return {{el:el,i:i,r:reach(el)}};}}).sort(function(a,b){{return a.r-b.r||a.i-b.i;}}).map(function(x){{return x.el;}});
+return b64({{ok:true,count:els.length,same_link:same,matches:els.slice(0,6).map(function(el){{var id=__mcpId(el,s);__mcpRememberTarget(el,id,s);
+  var o={{element_id:id,role:__mcpRole(el),tag:String(el.tagName).toLowerCase(),text:clean(__mcpText(el)).slice(0,120),confidence:1}};
+  return o;}})}});
+}})()"""
 
 
 def _stale_target_locator(
@@ -4642,13 +4809,13 @@ _EXPECT_DOWNLOAD_TIMEOUT_S = 60.0
 # a network request is not a submission. These need a check (expect) to be confirmed.
 _REACTED_VERIFICATIONS = frozenset({
     "state_changed", "dom_mutated", "async_state_changed", "async_dom_mutated", "async_network_activity",
-    "async_navigation",
+    "async_navigation", "navigation_started",
 })
 _UNCONFIRMED_VERIFICATIONS = frozenset({
     "editor_model_unconfirmed", "dom_text_only", "editor_pending", "deferred_pending", "focus_settling",
     "editor_render_unconfirmed", "editor_rerendered_text",
 })
-_CONFIRMED_VERIFICATIONS = frozenset({"value_applied", "value_applied_async"})
+_CONFIRMED_VERIFICATIONS = frozenset({"value_applied", "value_applied_async", "page_opened"})
 _BLOCKED_ERRORS = frozenset({
     "chrome_debugger_blocked", "foreground_not_authorized", "capability_required", "policy_denied",
     "approval_denied", "trusted_input_unavailable",
@@ -4850,6 +5017,39 @@ def _flag_unconfirmed(response: Dict[str, Any]) -> None:
     if pending:
         response["unconfirmed_actions"] = pending
         response["confirm_hint"] = CONFIRM_HINT
+
+
+# How a step was carried out: for the log and for a failed step, not for a step that worked.
+_STEP_DIAGNOSTICS = frozenset({
+    "deferred", "activation_target", "activation_trace", "activation_mode", "input_trust",
+    "trusted_input_available", "trusted_input_required", "readiness", "readiness_fused", "phase_ms",
+    "coverage",
+})
+
+
+def compact_act_response(response: Dict[str, Any]) -> Dict[str, Any]:
+    """browser_act's answer for the calling model: a step that worked without its diagnostics. A failed or
+    unverified step keeps them all; the log has the full result either way."""
+    if not isinstance(response, dict) or not isinstance(response.get("actions"), list):
+        return response
+    rows = []
+    for item in response["actions"]:
+        if isinstance(item, dict) and item.get("ok") and item.get("outcome") in {"confirmed", "page_reacted"}:
+            item = {key: value for key, value in item.items() if key not in _STEP_DIAGNOSTICS and value is not None
+                    and not (key == "foreground_fallback" and value is False)}
+            target = item.get("resolved_target")
+            if isinstance(target, dict):
+                kept = {key: target[key] for key in ("element_id", "role", "text") if target.get(key)}
+                ambiguity = (target.get("decision") or {}).get("ambiguity") if isinstance(target.get("decision"), dict) else None
+                if isinstance(ambiguity, dict) and ambiguity.get("ambiguous"):
+                    kept["also_matched"] = max(1, int(ambiguity.get("candidate_count") or 2) - 1)
+                item["resolved_target"] = kept
+        rows.append(item)
+    out = {**response, "actions": rows}
+    if response.get("ok"):
+        out.pop("transport", None)
+        out.pop("internal_js_calls", None)
+    return out
 
 
 def _autocomplete_values_problem(values: Any) -> Optional[str]:
@@ -5056,7 +5256,11 @@ def _browser_act_impl(
             rest.pop("confirm_hint", None)
             _flag_unconfirmed(rest)
             return rest
-        _ensure_visual_companion(settings, b, window_index, tab_index, tab_handle)
+        # A page still being loaded gets its marker once that first wait is over: put there earlier it is
+        # lost with the page, and it would only hold the wait up.
+        loading_first = actions[0]["type"] == "wait" and _wait_kind(actions[0]) in _PAGE_WAITS
+        if not loading_first:
+            _ensure_visual_companion(settings, b, window_index, tab_index, tab_handle)
         # A batch that only reads (extract, read, wait, network, pdf) leases the tab the way observe
         # does: it never takes a tab another agent holds, and needs no observe of its own first.
         read_only = all(item["type"] in _NON_MUTATING_ACT_TYPES for item in actions)
@@ -5175,6 +5379,53 @@ def _browser_act_locked(
         if browser == "Safari" and tab_handle:
             browser_tabs.expect_safari_navigation(tab_handle)
 
+    def resolve_selector(
+        action: Dict[str, Any], selector: str, words: str, within: Optional[str],
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """The one element a selector names. Several different matches are never guessed between."""
+        nonlocal internal_js_calls
+        if within:
+            return dict(action), {
+                "ok": False, "error": "selector_invalid", "selector": selector,
+                "message": "within works with query, role or text_match, not with selector."}
+        css, text = _split_text_selector(selector)
+        deadline = time.monotonic() + _late_target_wait_s(action, results)
+        while True:
+            found = _run_json_js(settings, browser, _selector_target_js(css, text), window_index, tab_index, tab_handle)
+            internal_js_calls += 1
+            if found.get("count") or found.get("ok") is False or time.monotonic() >= deadline:
+                break
+            cancellable_sleep(0.2)
+        if words and not text and int(found.get("count") or 0) > 1 and not found.get("same_link"):
+            narrowed = _run_json_js(settings, browser, _selector_target_js(css, words), window_index, tab_index, tab_handle)
+            internal_js_calls += 1
+            found = narrowed if narrowed.get("count") else found
+        matches = [item for item in (found.get("matches") or []) if isinstance(item, dict)]
+        if matches and (found.get("count") == 1 or found.get("same_link")):
+            return {**action, "element_id": matches[0].get("element_id")}, matches[0]
+        failure: Dict[str, Any] = {"ok": False, "error": "target_not_found", "selector": selector}
+        if found.get("ok") is False:
+            failure.update(error=str(found.get("error") or "selector_invalid"),
+                           message="Not a CSS selector this page accepts; use query='<visible words>' or an element_id.")
+        elif matches:
+            failure.update(error="selector_ambiguous", match_count=found.get("count"),
+                           message="Several different elements match, so nothing was done; pick one by element_id or add query.")
+        else:
+            failure["message"] = "Nothing on this page matches the selector; use query='<visible words>' or an element_id."
+            hint = text or " ".join(re.findall(r"[^\W_]+", " ".join(_SELECTOR_WORDS_RE.findall(selector)).rsplit("/", 1)[-1]))
+            try:
+                if hint:
+                    matches = (browser_find(settings, browser, query=hint, window_index=window_index, tab_index=tab_index,
+                                            tab_handle=tab_handle, max_results=5).get("matches") or [])[:5]
+                    internal_js_calls += 1
+            except HTTPException:
+                matches = []
+        near = [{key: item[key] for key in ("element_id", "role", "text") if item.get(key)}
+                for item in matches if isinstance(item, dict)]
+        if near:
+            failure["near_matches"] = near
+        return dict(action), failure
+
     def resolve_target(action: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
         nonlocal internal_js_calls
         if action.get("element_id"):
@@ -5185,6 +5436,12 @@ def _browser_act_locked(
         within = str(action.get("within") or "").strip() or None
         within_element_id = str(action.get("within_element_id") or "").strip() or None
         within_levels = action.get("within_levels")
+        selector = _target_selector(action)
+        if selector:
+            resolved, chosen = resolve_selector(action, selector, str(match_text or query or ""), within or within_element_id)
+            # Words given as well as a selector still name the target when the selector does not.
+            if not (query or role or match_text) or chosen.get("ok") is not False:
+                return resolved, chosen
         if not query and not role and not match_text:
             return dict(action), None
         find_args = dict(
@@ -5337,6 +5594,7 @@ def _browser_act_locked(
                     window_index, tab_index, tab_handle, mutation_revalidator=revalidate_mutation,
                 )
                 internal_js_calls += int(clicked.pop("_js_calls", 0))
+                clicked.pop("_moved", None)
                 if not clicked.get("ok") and clicked.get("error") != "action_no_effect":
                     return None, {key: value for key, value in clicked.items() if key not in {"type", "_compact_state"}}
                 notes["opened_reply"] = _post_label(opener) or "reply"
@@ -5482,6 +5740,7 @@ def _browser_act_locked(
         )
         internal_js_calls += int(clicked.pop("_js_calls", 0))
         clicked.pop("_compact_state", None)
+        clicked.pop("_moved", None)
         if clicked.get("no_side_effect") or (not clicked.get("ok") and clicked.get("error") != "action_no_effect"):
             detail = {key: value for key, value in clicked.items() if key not in {"type", "ok"}}
             return {**out, **detail, "type": "post", "ok": False, "stage": "submit"}
@@ -5561,6 +5820,7 @@ def _browser_act_locked(
                 done = _verified_dom_action(settings, browser, step, None, window_index, tab_index, tab_handle,
                                             mutation_revalidator=revalidate_mutation)
             internal_js_calls += int(done.pop("_js_calls", 0))
+            done.pop("_moved", None)
             return done
 
         def mutating_page_js(js: str) -> Dict[str, Any]:
@@ -5759,6 +6019,39 @@ def _browser_act_locked(
                             "them, then fill just those.")
         return out
 
+    # The batch reached another page; read_since_move: its text was already returned after that.
+    moved_page = False
+    read_since_move = False
+    page_settled = False  # the step just before this one waited until the page was ready
+
+    def follow_page(step_result: Dict[str, Any], position: int) -> None:
+        """After a click or key that opened another page, wait for that page (not the old one), so the next
+        step in the batch, or the state returned at its end, is the new page's."""
+        nonlocal internal_js_calls, in_flight, moved_page, read_since_move, page_settled
+        moved = step_result.pop("_moved", False)
+        if not moved or not step_result.get("ok"):
+            return
+        moved_page, read_since_move = True, False
+        following = actions[position + 1] if position + 1 < len(actions) else None
+        if isinstance(following, dict) and str(following.get("type") or "").lower() in {"wait", "dialog"}:
+            return  # the caller says what to wait for
+        if following is None and return_state == "none":
+            return
+        in_flight = []
+        ready = _wait_action(
+            settings, browser,
+            {"type": "wait", "for": "network_idle", "timeout_s": _FOLLOW_PAGE_WAIT_S, "stable_ms": 300,
+             "content_settle": True},
+            window_index, tab_index, initial_url, tab_handle,
+        )
+        internal_js_calls += int(ready.get("_js_calls", 0))
+        step_result["page_ready"] = bool(ready.get("matched"))
+        if moved == "link" and ready.get("matched"):
+            step_result["verification"] = "page_opened"  # a link's result is the page it leads to
+        page_settled = bool(ready.get("matched"))
+        if following is not None:
+            _ensure_visual_companion(settings, browser, window_index, tab_index, tab_handle, force=True)
+
     tab_lost: Optional[Dict[str, Any]] = None
     typ = ""
     # When each action began (epoch ms): expect download matches files from the start of its action.
@@ -5785,6 +6078,9 @@ def _browser_act_locked(
                 url_baselines[position + 1] = str(baseline.get("url") or initial_url)
             in_flight = []
             resolved_target: Optional[Dict[str, Any]] = None
+            if typ == "read" and page_settled:
+                action = {**action, "_settled": True}
+            page_settled = False
             work_action = dict(action)
             if _is_point_action(action):
                 if not flush_pending():
@@ -5942,8 +6238,10 @@ def _browser_act_locked(
                     if not action_result.get("ok") and not (
                         action.get("_expect_follows") and action_result.get("error") == "action_no_effect"
                     ):
+                        action_result.pop("_moved", None)
                         break
                     current_observation_id = None
+                    follow_page(action_result, position)
                 elif typ == "dialog":
                     dialog_result = _dialog_action(browser, action, tab_handle)
                     results.append(dialog_result)
@@ -5986,6 +6284,7 @@ def _browser_act_locked(
                     current_observation_id = None
                     if not read_result.get("ok"):
                         break
+                    read_since_move = True
                 elif typ == "extract":
                     extract_result = _extract_action(
                         settings, browser, action, window_index, tab_index, tab_handle,
@@ -6055,9 +6354,14 @@ def _browser_act_locked(
                     results.append(wait_result)
                     if not wait_result.get("matched") and action.get("required", True):
                         break
+                    if _wait_kind(action) in _PAGE_WAITS:
+                        page_settled = bool(wait_result.get("matched")) and _wait_kind(action) != "url_change"
+                        if (position == 0 or moved_page) and position + 1 < len(actions):
+                            _ensure_visual_companion(
+                                settings, browser, window_index, tab_index, tab_handle, force=True)
                 else:
                     key_action = dict(action)
-                    if not key_action.get("element_id") and any(key_action.get(k) for k in ("query", "target", "role", "text_match", "target_text")):
+                    if not key_action.get("element_id") and _has_locator(key_action):
                         key_action, resolved_target = resolve_target(key_action)
                         if isinstance(resolved_target, dict) and resolved_target.get("ok") is False:
                             results.append({"type": "key", **resolved_target})
@@ -6098,8 +6402,10 @@ def _browser_act_locked(
                             }
                         results.append(key_result)
                         if not key_result.get("ok"):
+                            key_result.pop("_moved", None)
                             break
                         current_observation_id = None
+                        follow_page(key_result, position)
                         continue
                     if eid:
                         mutation_target, blocked = revalidate_mutation("key")
@@ -6217,7 +6523,8 @@ def _browser_act_locked(
             # One read gives the light state and what the batch changed, so the
             # caller rarely needs another observe to verify or continue.
             summary = _run_json_js(
-                settings, browser, _changes_js(observation_id), window_index, tab_index, tab_handle,
+                settings, browser, _changes_js(observation_id, moved_page and not read_since_move),
+                window_index, tab_index, tab_handle,
             )
             response["internal_js_calls"] += 1
             animating_ms = int(summary.get("animating_ms") or 0)
@@ -6225,7 +6532,8 @@ def _browser_act_locked(
                 # A panel the batch opened is still animating in; its controls are not laid out yet.
                 cancellable_sleep(min(animating_ms, 600) / 1000 + 0.03)
                 summary = _run_json_js(
-                    settings, browser, _changes_js(observation_id), window_index, tab_index, tab_handle,
+                    settings, browser, _changes_js(observation_id, moved_page and not read_since_move),
+                    window_index, tab_index, tab_handle,
                 )
                 response["internal_js_calls"] += 1
             if isinstance(summary.get("changes"), dict):

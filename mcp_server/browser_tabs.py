@@ -242,6 +242,7 @@ def _claim_logical_lease(
             active["origin"] = current_origin or active.get("origin")
             active["profile"] = profile or active.get("profile")
             active["team_id"] = team_id or active.get("team_id")
+            active["created"] = bool(created_by_owner or active.get("created"))
             return {
                 "generation": int(active.get("generation") or 0),
                 "owner": owner,
@@ -270,6 +271,7 @@ def _claim_logical_lease(
             "profile": profile,
             "origin": current_origin,
             "generation": generation,
+            "created": bool(created_by_owner or (previous and previous.get("owner") == owner and previous.get("created"))),
             "created_at": now,
             "last_seen_at": now,
             "expires_at": now + _lease_ttl_s(),
@@ -314,6 +316,29 @@ def logical_lease_snapshot() -> Dict[str, Dict[str, Any]]:
     with _LEASE_LOCK:
         _prune_logical_leases_locked()
         return {handle: dict(lease) for handle, lease in _LOGICAL_LEASES.items()}
+
+
+def own_open_tab_on_site(browser: str, url: str, *, exclude: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """The latest tab this caller itself opened on the same site and still has, so it can go on there.
+
+    Only its own tabs: the person's tabs and other agents' tabs are never offered. Uses what the last tab
+    list saw; no extra scan."""
+    owner, _, _ = _logical_owner()
+    site = _site(url)
+    if not owner or not site:
+        return None
+    known = registry_snapshot()
+    app = _browser_key(browser)
+    with _LEASE_LOCK:
+        _prune_logical_leases_locked()
+        mine = sorted(
+            ((float(lease.get("last_seen_at") or 0), handle) for handle, lease in _LOGICAL_LEASES.items()
+             if lease.get("owner") == owner and lease.get("created") and handle != exclude), reverse=True)
+    for _seen, handle in mine:
+        row = known.get(handle)
+        if row and _browser_key(str(row.get("browser") or "")) == app and _site(row.get("url")) == site:
+            return {"tab_handle": handle, "url": str(row.get("url") or "")[:200]}
+    return None
 
 
 def preferred_window_for_owner(browser: str) -> Optional[int]:

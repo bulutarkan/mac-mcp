@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Repeated targets</title>
+<style>
+  nav { height: 40px; }
+  .shut { max-height: 0; overflow: hidden; }
+  .under { position: relative; }
+  .under a { position: absolute; top: 0; left: 0; }
+  .cover { position: absolute; top: 0; left: 0; width: 300px; height: 40px; background: #eee; z-index: 2; }
+  .gap { height: 3000px; }
+</style>
+<nav class="shut"><a href="follow_b.html">Guide (closed menu)</a></nav>
+<nav class="under"><a href="follow_b.html">Guide (covered menu)</a><div class="cover">Menu</div></nav>
+<main>
+  <button class="remove" onclick="document.getElementById('log').textContent+='first'">Remove</button>
+  <p id="log"></p>
+  <div class="gap"></div>
+  <p>Read the <a href="follow_b.html">whole guide</a>.</p>
+  <button class="remove" onclick="document.getElementById('log').textContent+='second'">Remove</button>
+</main>

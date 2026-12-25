@@ -34,6 +34,20 @@ To read a page (an article, a product page with its reviews, docs, a thread), on
 
 `browser_do` (or `browser_act` on an open tab) first scrolls through the page so content that loads on scroll is there, then puts the page back where it was and reads the text the browser shows: no scripts, styles, templates or hidden content. While anything on the page is still loading (a skeleton or `aria-busy` placeholder) it moves one screen at a time and waits on a placeholder until it is replaced; across a page where nothing loads it takes bigger steps. Loading stops at the end of the page or after `timeout_s` (default 12). `loaded.still_loading` above zero means placeholders were left, so part of the page may be missing from the text. The answer is under `read`: `text`, `total_chars`, `headings`, `complete` and `loaded` (how far it scrolled, why it stopped and whether anything was still loading). A page longer than `max_chars` (default 40,000, at most 100,000) comes in parts: pass `next_offset` back as `offset`; the parts join into the whole text and never split a word. `load_more:false` reads the page as it is. Text inside cross-origin frames and closed shadow roots is not included.
 
+### Following links in one call
+
+A job over several pages of one site is one call in one tab:
+
+```json
+{"browser":"Safari","url":"https://example.com/","actions":[{"type":"read"},{"type":"click","query":"Docs"},{"type":"read"},{"type":"click","query":"Install"},{"type":"read"}]}
+```
+
+- **A click that opens a page waits for that page.** The next action runs in the new page once it is readable, so no `wait` is needed between them, and the click is reported with `verification: "page_opened"`. A click followed by nothing returns the new page's title, headings and first controls (with ids for the next action) in `changes`.
+- **Every read comes back.** One `read` is returned as `read`; two or more as `reads`, a list of `{url, title, text, …}`. Without `max_chars` they share 40,000 characters. A field name extracted on two pages keeps the last value in `data` and the earlier ones in `earlier_data`.
+- **`read` lists the page's links** (`links`, "words -> address"), so the next click can be named by its words.
+- **Naming the target.** `query` (the visible words) is best. `selector` works too, including `text=Docs` and `a:has-text("Docs")`. It acts only when it names one element, or several links to one address (then one a click can reach, not the copy in a closed menu). Several different matches, also ones further down the page, return `selector_ambiguous` with `near_matches`, and nothing is clicked.
+- **Tabs.** `url` with a `tab_handle` opens the page in that tab; without one it opens a new background tab. `new_tab: true` always opens a new one.
+
 ### Several pages and tabs, network timeline, PDF and re-rendered targets
 
 - **Several tabs in one call.** `browser_do` with `tabs=["<handle>", ...]` (1-10 handles from `browser_list_tabs`) runs the same read-only actions (`extract`, `read`, `wait`, `network`, `pdf`, or the `extract=[...]` shortcut) on each tab where it is: no tab is brought forward or navigated. The answer is `tabs` (one `browser_do` result per tab), `tab_count` and `failed_count`. A tab another delegated agent holds is reported as `tab_owned_by_other_agent` for that tab only; it is never taken. Any batch that only reads leases its tab the way `browser_observe` does, so it needs no observe first.

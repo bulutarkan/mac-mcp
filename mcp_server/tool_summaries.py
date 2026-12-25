@@ -104,12 +104,13 @@ CORE_TOOL_SUMMARIES: Dict[str, str] = {
         "Not needed before acting: browser_act takes the same query/role/within and resolves the target itself."
     ),
     "browser_act": (
-        "BATCH-FIRST: observe once->one browser_act->verify from its changes. Form:{type:'fill',values:{label:value}}; "
-        "comment: {type:'post',text}. query/role/text_match +intent/within, no find first. Split only for dependencies."
+        "BATCH-FIRST: observe once->one browser_act->verify from its changes. Pages:[click,read] "
+        "{type:'fill',values:{label:value}} {type:'post',text} query/role/text_match +intent/within,no find first "
+        "Split only for dependencies"
     ),
     "browser_do": (
-        "One-shot workflow: URL -> actions -> extract. Read: actions=[{type:'read'}]. Several pages, ONE call: "
-        "urls=[...] opens all; tabs=[{tab_handle,actions}] acts per open tab. Multi-step: observe -> browser_act instead."
+        "One-shot workflow. Read: actions=[{type:'read'}]. Path: [read,{type:'click',query:'About'},read] returns every read. "
+        "Many pages: urls=[...]. Same site: url+tab_handle. Multi-step: observe -> browser_act instead."
     ),
     "browser_upload_artifact": (
         "Select a registered artifact (artifact_id + matching path) into an input[type=file] and verify it; never submits. "

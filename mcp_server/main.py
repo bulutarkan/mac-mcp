@@ -97,7 +97,7 @@ from .tools_browser import (
     browser_coordinate_click, browser_get_snapshot,
 )
 from .tools_browser_agent import (
-    _NON_MUTATING_ACT_TYPES, _run_json_js, browser_observe, browser_find, browser_act, normalize_act_actions,
+    _NON_MUTATING_ACT_TYPES, _run_json_js, browser_observe, browser_find, browser_act, compact_act_response, normalize_act_actions,
     semantic_extract_fields,
 )
 from .tools_browser import _norm_browser
@@ -178,28 +178,30 @@ MCP_AGENT_INSTRUCTIONS = (
     "A browser action's ok means it ran, not that its result happened: check outcome, and add expect (e.g. "
     "{text:'Pending review'}, {gone:'Choose an image'}) to clicks whose effect matters (copy link, insert image, "
     "submit) instead of reporting page_reacted as success. "
-    "Split browser action groups when an earlier action materially changes later controls, stale-target or human-takeover risk requires re-observation, "
+    "Chain steps you can name, also across pages (a click waits for the page it opens): one browser_act does "
+    "[{type:'click', text_match:'Docs'}, {type:'click', text_match:'Pricing'}, {type:'read'}]. "
+    "Split browser action groups only when an earlier action materially changes later controls you must see first, stale-target or human-takeover risk requires re-observation, "
     "or a consequential step needs a separate verification boundary. "
     "Browser routes: interactive work on a page is browser_observe -> one batched browser_act -> verify; a bounded one-shot "
     "workflow (open, act, extract, close) is a single browser_do, and so are several pages: urls=[...] opens them in "
-    "background tabs, tabs=[{tab_handle, actions}] fills or clicks in open tabs; never one call per page. Selector and coordinate "
-    "browser tools are advanced compatibility tools reached through tool_discover; use them only when browser_act cannot. "
+    "background tabs, tabs=[{tab_handle, actions}] fills or clicks in open tabs; never one call per page. Selector and coordinate browser tools "
+    "are advanced compatibility tools reached through tool_discover, for when browser_act cannot. "
     "Browser tabs: pass the tab_handle from browser_list_tabs or browser_do on every browser call. "
-    "At a login form, call browser_sign_in (via tool_invoke) instead of asking for or typing a password; it fills the owner's "
-    "saved login for that site without revealing it. "
+    "Stay in that tab: reach the site's other pages by clicking links or browser_do {url, tab_handle}; "
+    "a new tab is for another site. "
+    "At a login form, call browser_sign_in (via tool_invoke) instead of asking for or typing a password; it fills the owner's saved login unseen. "
     "browser_act and browser_do resolve query/role/within targets themselves; use browser_find only to read, never as a step before acting. Each browser_act "
     "returns changes (url/title, new elements with ids, messages, invalid fields, a modal) and fill each field's final "
     "value, so continue or verify from it instead of observing again; a missed target returns near_matches. "
-    "When every item repeats the same controls (a Reply under each comment, a button on each card), do not browser_find each control: "
-    "send one browser_act whose actions all carry within='a phrase that appears only in that item', e.g. click Reply -> type into role=textbox "
-    "-> click the submit control with role=button -> wait for:text with the posted text. "
-    "Posting a comment or reply is one action, {type:'post', text, within?}: it finds the comment box (within one item for "
-    "a reply, opening it with that item's Reply button when closed), types, presses that box's own submit button and confirms the text is on the page; posted=null means check "
+    "When every item repeats the same controls (Reply under each comment), do not browser_find each control: "
+    "one browser_act whose actions all carry within='a phrase only that item has', e.g. click Reply -> type into role=textbox "
+    "-> click submit with role=button -> wait for:text. "
+    "Posting a comment or reply is one action, {type:'post', text, within?}: it finds (or opens) the "
+    "comment box, types, submits and confirms the text is on the page; posted=null means check "
     "before posting again. To read a page (article, docs, thread, "
-    "reviews), one browser_do {url, actions:[{type:'read'}]} returns all its text, content that loads on scroll included; a longer page continues with offset=next_offset. Do not page through "
-    "it with extract or observe; read puts the page back where it was. To move the page and work there, browser_act "
-    "{type:'scroll', dy:<px>} (or a target to bring into view) leaves it scrolled. For a repeating list whose items "
-    "you need one by one, browser_act {type:'scan'} with item_selector collects them. "
+    "reviews), one browser_do {url, actions:[{type:'read'}]} returns all its text, content that loads on scroll included; longer pages continue with offset=next_offset. Do not page through it with extract or observe. To move the page and work there, browser_act "
+    "{type:'scroll', dy:<px>} (or a target to bring into view) leaves it scrolled. For a repeating list's items "
+    "one by one, browser_act {type:'scan'} with item_selector collects them. "
     "Prefer the smallest number of tool calls and smallest bounded context that safely completes and verifies the task."
 )
 
@@ -228,7 +230,10 @@ BROWSER_ACT_DESCRIPTION = (
     "Off-screen targets are scrolled into view; a missed target returns near_matches. "
     "Combine independent type/select/click/scroll actions in the same actions list; custom dropdowns can use select. "
     "Targets may use stable element_id or semantic query/role/text_match, so element IDs are not always required. "
-    "Split into separate action groups only when an earlier action materially changes later controls, stale-target or human-takeover risk requires re-observation, "
+    "Chains across pages work too: a click or Enter that opens another page waits until that page is ready (page_ready), so later "
+    "steps act there: [{type:'click', text_match:'Docs'}, {type:'click', text_match:'Pricing'}, {type:'read'}] is one call. "
+    "When the batch ends on a new page without a read, changes lists its headings and first controls ('<element_id> <role> <text>'): act on them, no observe needed. "
+    "Split into separate action groups only when an earlier action materially changes later controls and you must see them to choose the next target, stale-target or human-takeover risk requires re-observation, "
     "or a consequential step needs separate verification. Perform up to 20 browser actions in one MCP call. Supports click, type, async custom select, scroll, key and waits. "
     "Editing text: type replaces ALL existing text in the field, even when only part of it is selected; clear:false appends "
     "at the end; partial edits are refused (a selected word, a range), never turned "
@@ -380,6 +385,8 @@ def _fit_extraction_page(payload: Dict[str, Any], budget: int) -> Dict[str, Any]
     return out
 
 
+# Several reads in one browser_do share this, the default length of one read.
+_BROWSER_DO_READ_CHARS = 40_000
 # browser_do gives each scan this share of its answer; the scan reads no more than that.
 _BROWSER_DO_SCAN_BYTES = _BROWSER_DO_OUTPUT_BUDGET_BYTES // 2
 
@@ -390,7 +397,7 @@ def _fit_browser_do_output(payload: Dict[str, Any], budget_bytes: int = _BROWSER
     Scan records are never cut here: the page's cursor has already moved past them, so a
     cut record would be lost. The scan itself was capped to fit (_BROWSER_DO_SCAN_BYTES).
     A read is the page text asked for; it is bounded by its own max_chars and next_offset."""
-    scans = {key: payload[key] for key in ("scan", "scans", "read") if key in payload}
+    scans = {key: payload[key] for key in ("scan", "scans", "read", "reads", "earlier_data") if key in payload}
     if scans:
         rest = {key: value for key, value in payload.items() if key not in scans}
         room = max(1_024, int(budget_bytes) - _browser_json_bytes(scans))
@@ -2391,13 +2398,13 @@ def create_app():
                            tab_index: Optional[int] = None, tab_handle: Optional[str] = None,
                            return_state: ActReturnState = "compact", allow_foreground: bool = False,
                            frame: Optional[str] = None) -> Dict[str, Any]:
-        return await asyncio.to_thread(
+        return compact_act_response(await asyncio.to_thread(
             _log, audit_logger, "browser_act",
             lambda: browser_act(settings, browser=browser, actions=actions,
                                  observation_id=observation_id, window_index=window_index,
                                  tab_index=tab_index, tab_handle=tab_handle,
                                  return_state=return_state, allow_foreground=allow_foreground, frame=frame),
-        )
+        ))
 
     @mcp.tool(
         name="browser_sign_in",
@@ -2420,7 +2427,7 @@ def create_app():
         )
 
     def _browser_do_page(browser: str, url: Optional[str], actions: Optional[List[Dict[str, Any]]],
-                         new_tab: bool, background: bool, window_index: int, tab_index: Optional[int],
+                         new_tab: Optional[bool], background: bool, window_index: int, tab_index: Optional[int],
                          tab_handle: Optional[str], wait_after_open: bool, return_state: str,
                          allow_foreground: bool, close_after: bool, debug: bool, extract: Optional[List[str]],
                          preopened: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -2428,6 +2435,12 @@ def create_app():
         it counts as opened by this call (wait after open, close_after, mutation_dispatched)."""
         handle = tab_handle
         opened = preopened
+        offer_own_tab = False
+        reusable: Optional[Dict[str, Any]] = None
+        if new_tab is None:
+            # A named tab is where the caller works: go on there. A tab to be closed again is always its own.
+            new_tab = close_after or not tab_handle
+            offer_own_tab = bool(url and new_tab and not close_after and opened is None)
         # Reject a malformed action before the tab is opened or navigated.
         requested_actions = normalize_act_actions(list(actions)) if actions else []
         work_actions = list(requested_actions)
@@ -2439,6 +2452,14 @@ def create_app():
                 if action.get("type") == "scan" else action
                 for action in work_actions
             ]
+        read_count = sum(1 for action in work_actions if action.get("type") == "read")
+        if read_count > 1:
+            # Every read comes back, so they share what one read may return.
+            share = max(4_000, _BROWSER_DO_READ_CHARS // read_count)
+            work_actions = [{"max_chars": share, **action} if action.get("type") == "read" else action for action in work_actions]
+        if close_after:
+            # The tab is gone afterwards, so there is nothing to click on from here.
+            work_actions = [{"links": False, **action} if action.get("type") == "read" else action for action in work_actions]
         semantic_fields = semantic_extract_fields(extract) if extract is not None else None
         automatic_actions = (1 if semantic_fields else 0) + (1 if (url or opened) and wait_after_open else 0)
         if len(work_actions) + automatic_actions > 20:
@@ -2452,7 +2473,7 @@ def create_app():
             opened = browser_open_url(
                 settings, browser=browser, url=url, new_tab=new_tab, background=background,
                 window_index=window_index, tab_index=(tab_index if not new_tab else None),
-                tab_handle=tab_handle,
+                tab_handle=tab_handle, claim_visual=not wait_after_open,
             )
             if not new_tab and tab_handle and opened.get("tab_handle") != tab_handle:
                 raise HTTPException(
@@ -2461,8 +2482,11 @@ def create_app():
                 )
         if opened is not None:
             handle = opened.get("tab_handle") or handle
+            if offer_own_tab and url:
+                reusable = browser_tabs.own_open_tab_on_site(browser, url, exclude=handle)
             if wait_after_open:
-                work_actions.insert(0, {"type": "wait", "for": "network_idle", "timeout_s": 4, "stable_ms": 300, "required": False})
+                work_actions.insert(0, {"type": "wait", "for": "network_idle", "timeout_s": 4, "stable_ms": 300,
+                                        "content_settle": True, "required": False})
         if semantic_fields:
             work_actions.append({"type": "extract", "fields": semantic_fields, "max_chars": 6_000})
         elif not requested_actions:
@@ -2503,7 +2527,9 @@ def create_app():
         extraction_meta: Dict[str, Any] = {}
         errors = []
         scans: List[Dict[str, Any]] = []
-        read: Optional[Dict[str, Any]] = None
+        reads: List[Dict[str, Any]] = []
+        earlier_data: List[Dict[str, Any]] = []
+        data_page: Dict[str, Any] = {}
         pdf: Optional[Dict[str, Any]] = None
         network: Optional[Dict[str, Any]] = None
         for item in result.get("actions") or []:
@@ -2513,9 +2539,9 @@ def create_app():
             if item.get("type") == "network" and item.get("ok") is not False:
                 network = {key: value for key, value in item.items() if key not in {"ok", "type"}}
             if item.get("type") == "read" and item.get("ok") is not False:
-                read = {key: item[key] for key in (
-                    "text", "offset", "returned_chars", "total_chars", "next_offset", "complete", "headings",
-                    "loaded", "coverage") if key in item}
+                reads.append({key: item[key] for key in (
+                    "url", "title", "text", "offset", "returned_chars", "total_chars", "next_offset", "complete", "headings",
+                    "links", "loaded", "coverage") if key in item})
                 final_url = item.get("url") or final_url
                 final_title = item.get("title") or final_title
             if item.get("type") == "scan" and item.get("ok") is not False:
@@ -2523,6 +2549,11 @@ def create_app():
                     "items", "count", "stopped", "complete", "has_more", "next_cursor", "total_seen",
                     "steps", "key_field", "coverage", "duration_ms") if key in item})
             if item.get("type") == "extract" and isinstance(item.get("data"), dict):
+                replaced = {name: data[name] for name in item["data"] if name in data}
+                if replaced:
+                    # The same field from an earlier page of this chain is kept beside the last one.
+                    earlier_data.append({**data_page, "data": replaced})
+                data_page = {key: item[key] for key in ("url", "title") if item.get(key)}
                 data.update(item["data"])
                 for key in ("matched_counts", "fields"):
                     extraction_meta.setdefault(key, {}).update(item.get(key) or {})
@@ -2532,7 +2563,8 @@ def create_app():
                 final_url = item.get("url") or final_url
                 final_title = item.get("title") or final_title
             if item.get("ok") is False or item.get("matched") is False:
-                errors.append({k: item.get(k) for k in ("type", "error", "for", "timed_out") if item.get(k) is not None})
+                errors.append({k: item.get(k) for k in (
+                    "type", "error", "reason_code", "for", "timed_out", "selector", "query", "message", "near_matches") if item.get(k) is not None})
         progress = result.get("progress") if isinstance(result.get("progress"), dict) else {}
         compact: Dict[str, Any] = {
             "ok": bool(result.get("ok")),
@@ -2547,8 +2579,13 @@ def create_app():
             "mutation_dispatched": bool(result.get("mutation_dispatched") or opened),
         }
         compact.update(extraction_meta)
-        if read is not None:
-            compact["read"] = read
+        if len(reads) == 1:
+            # Its url and title are the result's own.
+            compact["read"] = {key: value for key, value in reads[0].items() if key not in {"url", "title"}}
+        elif reads:
+            compact["reads"] = reads
+        if earlier_data:
+            compact["earlier_data"] = earlier_data
         if pdf is not None:
             compact["pdf"] = pdf
         if network is not None:
@@ -2559,6 +2596,12 @@ def create_app():
             compact["scans"] = scans
         if progress:
             compact["progress"] = progress
+        if isinstance(result.get("changes"), dict) and result["changes"]:
+            compact["changes"] = result["changes"]
+        if reusable is not None:
+            compact["open_tab"] = {
+                **reusable, "hint": "You already had this tab open on the same site. Next time click its links or pass its "
+                                    "tab_handle with the url instead of opening another tab."}
         if errors:
             compact["errors"] = errors
         # A click nothing confirmed is not done: say which actions, as browser_act does.
@@ -2579,7 +2622,7 @@ def create_app():
 
     async def _browser_do_many(browser: str, urls: Optional[List[str]], tabs: Optional[List[Any]],
                                actions: Optional[List[Dict[str, Any]]], *, url: Optional[str],
-                               tab_handle: Optional[str], new_tab: bool, background: bool,
+                               tab_handle: Optional[str], new_tab: Optional[bool], background: bool,
                                allow_foreground: bool, wait_after_open: bool, return_state: str,
                                close_after: bool, debug: bool, extract: Optional[List[str]]) -> Dict[str, Any]:
         """browser_do over several pages in one call: urls=[...] opens each in a new background tab (#140),
@@ -2598,7 +2641,7 @@ def create_app():
                 raise HTTPException(status.HTTP_400_BAD_REQUEST, "urls takes 1-10 URLs.")
             if url or tab_handle:
                 raise HTTPException(status.HTTP_400_BAD_REQUEST, "urls opens its own tabs: leave url and tab_handle unset.")
-            if not new_tab or not background or allow_foreground:
+            if new_tab is False or not background or allow_foreground:
                 raise HTTPException(status.HTTP_400_BAD_REQUEST,
                                     "urls opens every page in a new background tab: leave new_tab, background and allow_foreground unset.")
             # Open every tab first, one after another (opening is serial per browser anyway); then the pages
@@ -2607,7 +2650,8 @@ def create_app():
             for target in targets:
                 try:
                     opened = await asyncio.to_thread(_log, audit_logger, "browser_do", lambda target=target: browser_open_url(
-                        settings, browser=b, url=target, new_tab=True, background=True))
+                        settings, browser=b, url=target, new_tab=True, background=True,
+                        claim_visual=not wait_after_open))
                 except HTTPException as exc:
                     jobs.append(_browser_do_failure(exc, requested_url=target))
                     continue
@@ -2690,10 +2734,14 @@ def create_app():
     @mcp.tool(
         name="browser_do",
         description=(
-            "One-shot browser workflow in one call: open a URL (or reuse tab_handle) -> wait -> optional actions -> extract -> "
-            "optional close_after. To read a whole page use actions=[{type:'read'}]: all of its text in one call (content that "
+            "One-shot browser workflow in one call: open a URL -> wait -> optional actions -> extract -> optional close_after. "
+            "To go to another page of a site you already have open, click its link there, or pass url with that tab_handle: "
+            "it loads in the same tab. url alone opens a new tab. Actions may click through pages: each click waits for the "
+            "page it opens, so a whole path is one call: [read, click, read, click, read] returns every page read (reads[]). "
+            "Name a link by its words, {type:'click', query:'About'}; no look at the page first. To read a whole page use actions=[{type:'read'}]: all of its text in one call (content that "
             "loads on scroll included), under read with total_chars; continue a longer page with offset=next_offset. "
             "For research use extract=['price','cancellation','parking','rating'] for compact semantic reads. "
+            "Read also lists links (label -> address) you can click next by their text. "
             "For interactive, multi-step work on a page use browser_observe -> batched browser_act -> verify instead. "
             "Leave return_state='none' normally; debug=true can expose raw/full state. "
             "For selector reads use actions=[{type:'extract',fields:[{name:'reviews',selector:'.review',all:true}]}]. "
@@ -2709,7 +2757,7 @@ def create_app():
     )
     async def _browser_do(browser: str, url: Optional[str] = None,
                           actions: OptionalBrowserActions = None,
-                          new_tab: bool = True, background: bool = True,
+                          new_tab: Optional[bool] = None, background: bool = True,
                           window_index: int = 1, tab_index: Optional[int] = None,
                           tab_handle: Optional[str] = None, wait_after_open: bool = True,
                           return_state: DoReturnState = "none", allow_foreground: bool = False,
