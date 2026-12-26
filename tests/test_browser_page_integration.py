@@ -13,6 +13,7 @@ MAC_MCP_TEST_CHROME overrides the Chrome binary.
 from __future__ import annotations
 
 import base64
+import dataclasses
 import functools
 import http.server
 import itertools
@@ -74,6 +75,46 @@ class Page:
     def close(self) -> None:
         self.ws.close()
         urllib.request.urlopen(f"http://127.0.0.1:{self.port}/json/close/{self.target_id}", timeout=10).read()
+
+
+class SafariLikePage(Page):
+    """A page another tab opened, with its scripts run from there.
+
+    Safari's "do JavaScript" keeps answering from the old document until the next page commits. DevTools holds a
+    navigating tab's scripts back instead, which hides what a tool does to the page it is leaving.
+    """
+
+    def js(self, expression: str):
+        return super().js(f"window.opened.eval({json.dumps(expression)})")
+
+
+class FixtureHandler(http.server.SimpleHTTPRequestHandler):
+    """Fixture files, plus /slow/<ms>/<path> (answers late) and /download/<name> (an attachment)."""
+
+    def log_message(self, *_args) -> None:
+        pass
+
+    def end_headers(self) -> None:
+        self.send_header("Cache-Control", "no-store")  # a page Chrome keeps is not slow the second time
+        super().end_headers()
+
+    def do_GET(self) -> None:
+        parts = self.path.split("/")
+        if parts[1] == "download":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", f'attachment; filename="{parts[2]}"')
+            self.send_header("Content-Length", "4")
+            self.end_headers()
+            self.wfile.write(b"a,b\n")
+            return
+        if parts[1] == "slow":
+            time.sleep(int(parts[2]) / 1000)
+            self.path = "/" + "/".join(parts[3:])
+        try:
+            super().do_GET()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 def label(element: dict) -> str:
@@ -140,11 +181,15 @@ class Tools:
 class BrowserPageIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(FIXTURES))
-        handler.log_message = lambda *args: None
+        handler = functools.partial(FixtureHandler, directory=str(FIXTURES))
         cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         cls.profile = Path(tempfile.mkdtemp(prefix="mac-mcp-chrome-"))
+        cls.downloads = cls.profile / "downloads"
+        cls.downloads.mkdir()
+        (cls.profile / "Default").mkdir()
+        (cls.profile / "Default" / "Preferences").write_text(json.dumps(
+            {"download": {"default_directory": str(cls.downloads), "prompt_for_download": False}}))
         cls.chrome = subprocess.Popen(
             [CHROME, "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={cls.profile}",
              "--no-first-run", "--no-default-browser-check", "--window-size=1440,900", "about:blank"],
@@ -987,6 +1032,166 @@ class BrowserPageIntegrationTests(unittest.TestCase):
             out = self.tools("follow_a.html").act(steps)
             private = [key for row in [out, *out["actions"]] for key in row if key.startswith("_")]
             self.assertEqual([], private, steps)
+
+    # A click whose next page takes its time. Until that page is there, the browser still shows the old one and
+    # runs scripts in it, so a step that goes on too early acts on the page the click was leaving.
+
+    def safari_like(self, name: str) -> Tools:
+        opener = self.open("follow_b.html")
+        opener.cmd("Runtime.evaluate", userGesture=True,
+                   expression=f"window.opened = window.open('/{name}', 'fixture', 'width=1100,height=800')")
+        page = SafariLikePage(opener.ws, opener.target_id, opener.port)
+        self.addCleanup(opener.js, "window.opened.close()")
+        path = json.dumps("/" + name.split("?")[0])
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not page.js(
+            f"location.pathname === {path} && document.readyState === 'complete' && !!document.querySelector('h1')"
+        ):
+            time.sleep(0.05)
+        tools = Tools(page, self.url.replace("follow_b.html", name))
+        stack = ExitStack()
+        stack.enter_context(tools.active())
+        self.addCleanup(stack.close)
+        return tools
+
+    def deleted_on(self, tools: Tools):
+        return tools.page.js("localStorage.getItem('deleted')")
+
+    def assert_acts_on_b(self, name: str, query: str, **expected) -> dict:
+        tools = self.safari_like(name)
+        out = tools.act([{"type": "click", "query": query}, {"type": "click", "query": "Delete item"}])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual("B", self.deleted_on(tools), "only the page the click opened was touched")
+        self.assertEqual("Page B", out["state"]["title"])
+        for key, value in expected.items():
+            self.assertEqual(value, out["actions"][0].get(key), out["actions"][0])
+        return out
+
+    def test_the_step_after_a_slow_link_waits_for_its_page(self) -> None:
+        for query in ("Medium next", "Slow next"):
+            with self.subTest(query):
+                self.assert_acts_on_b("leaving_a.html", query, page_ready=True, verification="page_opened",
+                                      outcome="confirmed")
+
+    def test_a_read_after_a_very_slow_link_is_the_new_pages(self) -> None:
+        tools = self.safari_like("leaving_a.html")
+        out = tools.act([{"type": "click", "query": "Very slow next"}, {"type": "read"}])
+        self.assertTrue(out["ok"], out)
+        self.assertIn("Page B", out["actions"][1]["text"])
+        self.assertNotIn("Page A", out["actions"][1]["text"])
+
+    def test_the_step_after_a_slow_form_waits_for_its_answer(self) -> None:
+        self.assert_acts_on_b("leaving_a.html", "Submit form", page_ready=True)
+
+    def test_a_submit_button_that_changes_its_words_still_leads_to_the_answer(self) -> None:
+        self.assert_acts_on_b("leaving_a.html", "Save order", page_ready=True)
+
+    def test_enter_in_a_slow_form_waits_for_its_answer(self) -> None:
+        tools = self.safari_like("leaving_a.html")
+        out = tools.act([{"type": "type", "query": "Search words", "text": "abc"}, {"type": "key", "key": "Enter"},
+                         {"type": "click", "query": "Delete item"}])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual("B", self.deleted_on(tools))
+
+    def test_a_page_that_never_stops_moving_is_still_the_old_page(self) -> None:
+        self.assert_acts_on_b("leaving_a.html?ticking", "Slow next", page_ready=True)
+
+    def test_a_new_page_with_a_hanging_image_does_not_stop_the_batch(self) -> None:
+        self.assert_acts_on_b("leaving_a.html", "Image next", page_ready=False)
+
+    def test_an_id_from_the_old_page_is_not_clicked_there_while_the_next_page_loads(self) -> None:
+        tools = self.safari_like("leaving_a.html")
+        old = tools.find("Delete item")["element_id"]
+        out = tools.act([{"type": "click", "query": "Slow next"}, {"type": "click", "element_id": old}])
+        self.assertNotEqual("A", self.deleted_on(tools), out)
+
+    def test_an_explicit_wait_does_not_take_the_old_page_for_the_next_one(self) -> None:
+        for wait in ({"type": "wait", "for": "network_idle", "timeout_s": 10}, {"type": "wait", "wait_s": 0.5},
+                     {"type": "wait", "for": "text", "text": "Delete item"}):
+            with self.subTest(wait=wait):
+                tools = self.safari_like("leaving_a.html")
+                out = tools.act([{"type": "click", "query": "Slow next"}, wait, {"type": "click", "query": "Delete item"}])
+                self.assertTrue(out["ok"], out)
+                self.assertEqual("B", self.deleted_on(tools))
+
+    def test_a_page_that_does_not_come_stops_the_batch_and_says_so(self) -> None:
+        tools = self.safari_like("leaving_a.html")
+        with patch.object(agent, "_NAVIGATION_WAIT_S", 5.0, create=True):
+            out = tools.act([{"type": "click", "query": "Endless next"}, {"type": "click", "query": "Delete item"},
+                             {"type": "read"}])
+        self.assertIsNone(self.deleted_on(tools))
+        click, stopped = out["actions"]
+        self.assertEqual((True, False, "page_reacted"), (click["ok"], click["page_ready"], click["outcome"]), click)
+        self.assertTrue(click["navigation_pending"])
+        self.assertEqual(("click", False, True, "navigation_not_finished"),
+                         (stopped["type"], stopped["ok"], stopped["not_run"], stopped["error"]), stopped)
+        self.assertEqual((False, "NAVIGATION_NOT_FINISHED", False, True),
+                         (out["ok"], out["reason_code"], out["automatic_retry"], out["observe_again"]), out)
+        self.assertEqual("Page A", out["state"]["title"], "the state names the page the browser still shows")
+
+    def test_a_batch_that_ends_on_a_slow_link_does_not_call_the_old_page_opened(self) -> None:
+        tools = self.safari_like("leaving_a.html")
+        started = time.monotonic()
+        out = tools.act([{"type": "click", "query": "Slow next"}])
+        self.assertLess(time.monotonic() - started, 5.9, "with no step to protect, the caller is not kept waiting")
+        click = out["actions"][0]
+        self.assertTrue(out["ok"], out)
+        self.assertEqual((False, True), (click["page_ready"], click["navigation_pending"]), click)
+        self.assertNotEqual("page_opened", click["verification"])
+
+    def test_a_link_that_downloads_is_not_a_page_that_opened(self) -> None:
+        tools = self.safari_like("leaving_a.html")
+        tools.settings = dataclasses.replace(tools.settings, download_dir=self.downloads)
+        started = time.monotonic()
+        out = tools.act([{"type": "click", "query": "Get report"}, {"type": "click", "query": "Delete item"}])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual("download_started", out["actions"][0]["verification"])
+        self.assertEqual("A", self.deleted_on(tools), "no page is coming, so the next step belongs here")
+        self.assertLess(time.monotonic() - started, 6)
+        tools = self.safari_like("leaving_a.html")  # Chrome asks before a page's second download
+        tools.settings = dataclasses.replace(tools.settings, download_dir=self.downloads)
+        out = tools.act([{"type": "click", "query": "Get report"}])
+        self.assertEqual("download_started", out["actions"][0]["verification"])
+        self.assertNotIn("navigation_pending", out["actions"][0])
+
+    def test_a_download_kept_somewhere_else_stops_the_batch_until_the_caller_says_it_is_one(self) -> None:
+        tools = self.safari_like("leaving_a.html")
+        elsewhere = self.profile / "elsewhere"
+        elsewhere.mkdir()
+        tools.settings = dataclasses.replace(tools.settings, download_dir=elsewhere)
+        with patch.object(agent, "_NAVIGATION_WAIT_S", 5.0, create=True):
+            out = tools.act([{"type": "click", "query": "Get report"}, {"type": "click", "query": "Delete item"}])
+        self.assertIsNone(self.deleted_on(tools))
+        self.assertNotEqual("page_opened", out["actions"][0]["verification"])
+        self.assertEqual("NAVIGATION_NOT_FINISHED", out["reason_code"])
+        self.assertIn("download", out["actions"][1]["message"])
+        with patch.object(agent, "_download_wait", return_value={"ok": True, "type": "wait", "for": "download", "matched": True}):
+            out = tools.act([{"type": "click", "query": "Get report"}, {"type": "wait", "for": "download"},
+                             {"type": "click", "query": "Delete item"}])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual("A", self.deleted_on(tools))
+
+    def test_a_route_inside_the_app_and_a_quick_link_do_not_wait_longer(self) -> None:
+        tools = self.safari_like("leaving_a.html")
+        started = time.monotonic()
+        out = tools.act([{"type": "click", "query": "App route"}, {"type": "click", "query": "Delete item"}])
+        self.assertTrue(out["ok"], out)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(("page_opened", True), (out["actions"][0]["verification"], out["actions"][0]["page_ready"]))
+        self.assertTrue(out["state"]["url"].endswith("/route/two"))
+        self.assertEqual("A", self.deleted_on(tools), "one document, another route")
+        started = time.monotonic()
+        self.assert_acts_on_b("leaving_a.html", "Quick next", page_ready=True, verification="page_opened")
+        self.assertLess(time.monotonic() - started, 4)
+
+    def test_a_form_the_page_sends_itself_is_not_a_navigation(self) -> None:
+        tools = self.safari_like("leaving_a.html")
+        started = time.monotonic()
+        out = tools.act([{"type": "click", "query": "Add note"}, {"type": "click", "query": "Delete item"}])
+        self.assertTrue(out["ok"], out)
+        self.assertNotIn("navigation_pending", out["actions"][0])
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual("A", self.deleted_on(tools))
 
     # browser_upload_artifact against a page that reacts to the file like real sites do. Only what a headless
     # browser has no equivalent for is replaced: the native Open panel (the file is set the way the browser

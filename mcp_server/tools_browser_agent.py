@@ -2359,12 +2359,12 @@ def _element_effect_state_js(element_id: str) -> str:
 {_browser_state_bootstrap()}
 function __mcpB64(obj){{return btoa(unescape(encodeURIComponent(JSON.stringify(obj))));}}
 var s=__mcpState(),el=__mcpRecoverElement({eid},s);
-if(!el) return __mcpB64({{ok:true,connected:false,related_mutation:null,url:location.href,title:document.title,leaving:__mcpLeaving(s),dom_revision:s.mutationRevision,modal_fingerprint:__mcpModalEffectFingerprint(),activation_network_count:Number(s.lastActivationTrace&&s.lastActivationTrace.network_count||0),activation_trace:s.lastActivationTrace||null}});
+if(!el) return __mcpB64({{ok:true,connected:false,related_mutation:null,url:location.href,title:document.title,leaving:__mcpLeaving(s),left_page:__mcpLeftPage(s),dom_revision:s.mutationRevision,modal_fingerprint:__mcpModalEffectFingerprint(),activation_network_count:Number(s.lastActivationTrace&&s.lastActivationTrace.network_count||0),activation_trace:s.lastActivationTrace||null}});
 var tag=String(el.tagName||'').toLowerCase(),role=__mcpRole(el),value='',text='';
 try{{value=('value' in el)?__mcpSafeValue(el):'';}}catch(e){{}}
 try{{if(!value&&(el.isContentEditable||role==='textbox'||role==='searchbox'))text=String(el.textContent||'');}}catch(e){{}}
 var focused=false;try{{focused=!!(el.ownerDocument&&el.ownerDocument.activeElement===el);}}catch(e){{}}
-return __mcpB64({{ok:true,connected:!!el.isConnected,related_mutation:__mcpRelatedMutation(el,Number(s.lastActivationAt||0)),url:location.href,title:document.title,leaving:__mcpLeaving(s),dom_revision:s.mutationRevision,tag:tag,role:role,value:value,text:text,
+return __mcpB64({{ok:true,connected:!!el.isConnected,related_mutation:__mcpRelatedMutation(el,Number(s.lastActivationAt||0)),url:location.href,title:document.title,leaving:__mcpLeaving(s),left_page:__mcpLeftPage(s),dom_revision:s.mutationRevision,tag:tag,role:role,value:value,text:text,
 checked:typeof el.checked==='boolean'?!!el.checked:null,aria_expanded:el.getAttribute('aria-expanded'),aria_selected:el.getAttribute('aria-selected'),aria_pressed:el.getAttribute('aria-pressed'),aria_checked:el.getAttribute('aria-checked'),class_name:String(el.className||''),focused:focused,modal_fingerprint:__mcpModalEffectFingerprint(),activation_network_count:Number(s.lastActivationTrace&&s.lastActivationTrace.network_count||0),activation_trace:s.lastActivationTrace||null}});
 }})()'''
 
@@ -2552,7 +2552,7 @@ def _dom_key_action(
                 break
             continue
         if post.get("leaving") or (post.get("url") and before.get("url") and post.get("url") != before.get("url")):
-            result["_moved"] = True
+            result["_moved"] = {"left_page": post.get("left_page")}
         if post.get("leaving"):
             result.update({"effect_observed": True, "verification": "navigation_started"})
         elif _effect_changed(before, post):
@@ -2569,7 +2569,7 @@ def _dom_key_action(
             "verification": "form_submitted" if result["form_submitted"] else "keydown_handled_by_page",
         })
     if result["form_submitted"]:
-        result["_moved"] = True  # the answer to the form is still on its way
+        result.setdefault("_moved", True)  # the answer to the form is still on its way
     if not result["effect_observed"] and not result.get("outcome_unknown"):
         result.update({
             "ok": False, "error": "action_no_effect", "reason_code": "ACTION_NO_EFFECT",
@@ -2599,6 +2599,16 @@ def _moved_after_lost_page(
         return None
     url = state.get("url")
     return bool(before_url is not None and url and url != before_url)
+
+
+_NAVIGATION_NOT_FINISHED = {
+    "ok": False, "not_run": True, "error": "navigation_not_finished", "reason_code": "NAVIGATION_NOT_FINISHED",
+    "no_side_effect": True, "automatic_retry": False, "observe_again": True,
+    "message": "The step before this one started to open another page, and the browser still shows the old one, so this "
+            "step and the ones after it did not run. Do not repeat the step before. Wait or observe until the new page "
+            "is there, then send the remaining steps. If that step starts a download, put {type:'wait', for:'download'} "
+            "after it.",
+}
 
 
 _OUTCOME_UNKNOWN = {
@@ -2956,7 +2966,14 @@ def _verified_dom_action(
     # delayed SPA commit can be observed without risking a duplicate destructive action.
     verify_started = _phase_clock()
     leads_away = bool(result.pop("_leads_away", False))
-    if result.get("ok") and typ in {"click", "double_click"} and (leads_away or not result.get("effect_observed")):
+    leaving = result.pop("_leaving", None)
+    if result.get("ok") and leaving:
+        # The page changed at once (a button that now says "Saving...") and is on its way out as well.
+        result.update({"effect_observed": True, "verification": "navigation_started", "_moved": leaving})
+        result.pop("observe_again", None)
+    if result.get("ok") and typ in {"click", "double_click"} and not leaving and (
+        leads_away or not result.get("effect_observed")
+    ):
         deadline = time.perf_counter() + max(
             0.1,
             min(float(action.get("verify_timeout_s", _ACTION_VERIFY_TIMEOUT_S)), 2.0),
@@ -2994,7 +3011,8 @@ def _verified_dom_action(
                 network_progressed = int(post.get("activation_network_count") or 0) > int(normalized_before_state.get("activation_network_count") or 0)
                 if post.get("leaving"):
                     # The browser is already on its way to the next page.
-                    result.update({"effect_observed": True, "verification": "navigation_started", "_moved": True})
+                    result.update({"effect_observed": True, "verification": "navigation_started",
+                                   "_moved": {"left_page": post.get("left_page")}})
                     result.pop("observe_again", None)
                     break
                 progressed = (
@@ -3133,9 +3151,10 @@ def _verified_dom_action(
     if isinstance(compact_state, dict):
         result["_compact_state"] = compact_state
         if typ in {"click", "double_click"} and before_url and compact_state.get("url") not in (None, before_url):
-            result["_moved"] = True
+            result.setdefault("_moved", True)
     if leads_away and result.get("_moved"):
-        result["_moved"] = "link"
+        moved = result["_moved"]
+        result["_moved"] = {**(moved if isinstance(moved, dict) else {}), "link": True}
     return result
 
 
@@ -3192,6 +3211,7 @@ def _event_wait_js(
         "fallback_ms": 750,
         "return_mode": "token" if return_mode == "token" else "promise",
         "content_settle": bool(action.get("content_settle")),
+        "left_page": str(action.get("_left_page") or ""),
     }
     return _fill_js(_browser_js("event_wait.js"), {
         "__BOOTSTRAP__": _browser_state_bootstrap(),
@@ -3211,12 +3231,25 @@ if(w.done)return __mcpB64(w.result);
 return __mcpB64({{ok:true,type:'wait',pending:true,matched:false,wait_token:{tok},
   wait_strategy:'event_driven',url:location.href,title:document.title,dom_revision:s.mutationRevision,
   event_count:Number(w.event_count||0),fallback_ticks:Number(w.fallback_ticks||0),
-  duration_ms:Math.max(0,Date.now()-Number(w.started_at||Date.now()))}});
+  duration_ms:Math.max(0,Date.now()-Number(w.started_at||Date.now())),
+  page_leaving:w.left_page?__mcpStillLeaving(s,w.left_page):undefined}});
+}})()'''
+
+
+def _page_leaving_js(left_page: str) -> str:
+    """Whether the tab still shows the page a click or key was leaving, and not the one it leads to."""
+    page = json.dumps(str(left_page or ""))
+    return f'''(function(){{
+var s=window.__macMcpBrowserAgent;
+return btoa(JSON.stringify({{ok:true,page_leaving:!!(s&&s.pageToken==={page}&&s.leavingAt)}}));
 }})()'''
 
 
 def _event_wait_result(result: Dict[str, Any], *, js_calls: int, started: float) -> Dict[str, Any]:
     out = dict(result)
+    page_leaving = out.pop("page_leaving", None)
+    if page_leaving is not None:
+        out["_page_leaving"] = bool(page_leaving)
     out.setdefault("ok", True)
     out.setdefault("type", "wait")
     out.setdefault("duration_ms", int((time.perf_counter() - started) * 1000))
@@ -3230,7 +3263,7 @@ def _event_wait_result(result: Dict[str, Any], *, js_calls: int, started: float)
     }
     payload_bytes = len(
         json.dumps(
-            {key: value for key, value in out.items() if key not in {"telemetry", "_compact_state"}},
+            {key: value for key, value in out.items() if key not in {"telemetry", "_compact_state", "_page_leaving"}},
             ensure_ascii=False, separators=(",", ":"),
         ).encode("utf-8")
     )
@@ -4249,6 +4282,42 @@ return __mcpB64({{ok:true,count:count,field_connected:connected,field_has_text:!
 }})()'''
 
 
+def _next_page_came(
+    settings: Settings, browser: str, left_page: str, limit_s: float,
+    window_index: int, tab_index: Optional[int], tab_handle: Optional[str],
+) -> bool:
+    """Wait, at most limit_s, until the tab shows another page than the one being left. Looks at least once."""
+    deadline = time.monotonic() + limit_s
+    while True:
+        try:
+            state = _run_json_js(settings, browser, _page_leaving_js(left_page), window_index, tab_index, tab_handle)
+            if not state.get("page_leaving"):
+                return True
+        except HTTPException as exc:
+            if _tab_loss_detail(exc) is not None:
+                raise
+            # Between two pages the tab may not answer.
+        if time.monotonic() >= deadline:
+            return False
+        cancellable_sleep(_NAVIGATION_POLL_S)
+
+
+def _download_began(settings: Settings, since_ms: Optional[int]) -> bool:
+    """A file that began to arrive in the downloads folder since then: the click led to it, not to a page."""
+    if since_ms is None:
+        return False
+    try:
+        for entry in settings.download_dir.iterdir():
+            stat = entry.stat()
+            # Where the system keeps it, the creation time: an earlier download that is still running is not this one.
+            made = getattr(stat, "st_birthtime", None)
+            if not entry.name.startswith(".") and (stat.st_ctime if made is None else made) * 1000 >= since_ms:
+                return True
+    except OSError:
+        pass
+    return False
+
+
 def _wait_action_polling(
     settings: Settings,
     browser: str,
@@ -4259,6 +4328,18 @@ def _wait_action_polling(
     tab_handle: Optional[str] = None,
 ) -> Dict[str, Any]:
     kind = str(action.get("for") or action.get("condition") or "selector").lower().strip()
+    left_page = str(action.get("_left_page") or "")
+    if left_page and kind in {"network_idle", "dom_stable"}:
+        # The page a click was leaving can be as quiet as it likes: it is not the page to wait for.
+        began = time.perf_counter()
+        limit_s = max(0.1, min(float(action.get("timeout_s", 10)), 60.0))
+        if not _next_page_came(settings, browser, left_page, limit_s, window_index, tab_index, tab_handle):
+            return {"ok": True, "type": "wait", "for": kind, "matched": False, "timed_out": True, "_page_leaving": True,
+                    "duration_ms": int((time.perf_counter() - began) * 1000), "_js_calls": 0}
+        rest = {key: value for key, value in action.items() if key != "_left_page"}
+        rest["timeout_s"] = max(0.1, limit_s - (time.perf_counter() - began))
+        return {**_wait_action_polling(settings, browser, rest, window_index, tab_index, initial_url, tab_handle),
+                "_page_leaving": False}
     timeout_s = max(0.1, min(float(action.get("timeout_s", 10)), 60.0))
     poll_s = max(0.05, min(float(action.get("poll_ms", 125)) / 1000.0, 1.0))
     started = time.perf_counter()
@@ -4338,6 +4419,9 @@ _WAIT_STATUS_POLL_MS = 200
 _PAGE_WAITS = frozenset({"network_idle", "dom_stable", "url_change"})
 # How long a batch waits for the page its own click or key opened.
 _FOLLOW_PAGE_WAIT_S = 4.0
+# How long a batch with more steps waits for that page to come at all, counted from the click or key.
+_NAVIGATION_WAIT_S = 12.0
+_NAVIGATION_POLL_S = 0.25
 
 
 def _wait_kind(action: Dict[str, Any]) -> str:
@@ -4472,6 +4556,7 @@ def _wait_action(
                 "Safari event waiter did not return a wait token.",
             )
         js_calls = 1
+        page_leaving = installed.get("page_leaving")
         if installed.get("pending") is False and "matched" in installed:
             return _event_wait_result(installed, js_calls=js_calls, started=started)
         status_poll_s = max(
@@ -4488,6 +4573,7 @@ def _wait_action(
                 window_index, tab_index, tab_handle,
             )
             js_calls += 1
+            page_leaving = result.get("page_leaving")
             if result.get("error") == "event_waiter_missing":
                 # The page was replaced while waiting (a redirect, a link still loading): the wait goes on there.
                 remaining = started + timeout_s - time.perf_counter()
@@ -4499,13 +4585,14 @@ def _wait_action(
                     window_index, tab_index, tab_handle,
                 )
                 js_calls += 1
+                page_leaving = result.get("page_leaving")
                 token = str(result.get("wait_token") or token)
             if not result.get("pending"):
                 return _event_wait_result(result, js_calls=js_calls, started=started)
         return _event_wait_result(
             {
                 "ok": True, "type": "wait", "for": kind, "matched": False,
-                "timed_out": True, "settled_by": "host_deadline",
+                "timed_out": True, "settled_by": "host_deadline", "page_leaving": page_leaving,
             },
             js_calls=js_calls, started=started,
         )
@@ -4818,7 +4905,7 @@ _UNCONFIRMED_VERIFICATIONS = frozenset({
 _CONFIRMED_VERIFICATIONS = frozenset({"value_applied", "value_applied_async", "page_opened"})
 _BLOCKED_ERRORS = frozenset({
     "chrome_debugger_blocked", "foreground_not_authorized", "capability_required", "policy_denied",
-    "approval_denied", "trusted_input_unavailable",
+    "approval_denied", "trusted_input_unavailable", "navigation_not_finished",
 })
 LOCAL_COPY_HINT = (
     "This page also keeps the text in the browser's own storage, so seeing it here, even after a reload, does not "
@@ -6023,32 +6110,77 @@ def _browser_act_locked(
     moved_page = False
     read_since_move = False
     page_settled = False  # the step just before this one waited until the page was ready
+    # A click or key is opening a page that is not there yet: nothing else may run on the page it is leaving.
+    leaving_from: Optional[Dict[str, Any]] = None
+
+    def next_page_is_here(limit_s: float) -> bool:
+        """Whether the page the last click or key opens is there, waiting for it at most limit_s."""
+        nonlocal leaving_from, moved_page
+        assert leaving_from is not None
+        deadline = time.monotonic() + limit_s
+        while True:
+            if _download_began(settings, leaving_from["since_ms"]):
+                # No page is coming: the click brought a file, and the next step belongs on this page.
+                leaving_from["step"].update({"verification": "download_started", "page_ready": True})
+                leaving_from["step"].pop("navigation_pending", None)
+                moved_page = False
+                break
+            remaining = deadline - time.monotonic()
+            if _next_page_came(settings, browser, leaving_from["left_page"], max(0.0, min(1.0, remaining)),
+                               window_index, tab_index, tab_handle):
+                break
+            if remaining <= 1.0:
+                return False
+        leaving_from = None
+        return True
+
+    def page_became_ready() -> bool:
+        nonlocal internal_js_calls, leaving_from
+        ready = _wait_action(
+            settings, browser,
+            {"type": "wait", "for": "network_idle", "timeout_s": _FOLLOW_PAGE_WAIT_S, "stable_ms": 300,
+             "content_settle": True, **({"_left_page": leaving_from["left_page"]} if leaving_from else {})},
+            window_index, tab_index, initial_url, tab_handle,
+        )
+        internal_js_calls += int(ready.get("_js_calls", 0))
+        if ready.get("matched") or ready.get("_page_leaving") is False:
+            leaving_from = None
+        return bool(ready.get("matched"))
 
     def follow_page(step_result: Dict[str, Any], position: int) -> None:
         """After a click or key that opened another page, wait for that page (not the old one), so the next
         step in the batch, or the state returned at its end, is the new page's."""
-        nonlocal internal_js_calls, in_flight, moved_page, read_since_move, page_settled
+        nonlocal in_flight, moved_page, read_since_move, page_settled, leaving_from
         moved = step_result.pop("_moved", False)
         if not moved or not step_result.get("ok"):
             return
         moved_page, read_since_move = True, False
+        to_link = isinstance(moved, dict) and bool(moved.get("link"))
+        left_page = moved.get("left_page") if isinstance(moved, dict) else None
+        leaving_from = {
+            "left_page": left_page, "step": step_result, "link": to_link, "since_ms": action_started_ms,
+            "until": time.monotonic() + _NAVIGATION_WAIT_S,
+        } if left_page else None
         following = actions[position + 1] if position + 1 < len(actions) else None
         if isinstance(following, dict) and str(following.get("type") or "").lower() in {"wait", "dialog"}:
             return  # the caller says what to wait for
         if following is None and return_state == "none":
             return
         in_flight = []
-        ready = _wait_action(
-            settings, browser,
-            {"type": "wait", "for": "network_idle", "timeout_s": _FOLLOW_PAGE_WAIT_S, "stable_ms": 300,
-             "content_settle": True},
-            window_index, tab_index, initial_url, tab_handle,
-        )
-        internal_js_calls += int(ready.get("_js_calls", 0))
-        step_result["page_ready"] = bool(ready.get("matched"))
-        if moved == "link" and ready.get("matched"):
+        ready = page_became_ready()
+        if leaving_from is not None:
+            # Still the old page. Only a batch that goes on has a reason to keep waiting for the new one.
+            more_s = leaving_from["until"] - time.monotonic() if following is not None else 0.0
+            if not next_page_is_here(max(0.0, more_s)):
+                step_result.update({"page_ready": False, "navigation_pending": True, "observe_again": True})
+                return
+            if step_result.get("verification") == "download_started":
+                return
+            ready = page_became_ready()
+        step_result["page_ready"] = ready
+        if to_link and ready:
             step_result["verification"] = "page_opened"  # a link's result is the page it leads to
-        page_settled = bool(ready.get("matched"))
+        page_settled = ready
         if following is not None:
             _ensure_visual_companion(settings, browser, window_index, tab_index, tab_handle, force=True)
 
@@ -6066,6 +6198,14 @@ def _browser_act_locked(
             previous_started_ms, action_started_ms = action_started_ms, int(time.time() * 1000)
             typ = str(action.get("type") or "").lower().replace("-", "_")
             following = actions[position + 1] if position + 1 < len(actions) else None
+            if leaving_from is not None and typ not in {"wait", "dialog"} and not next_page_is_here(0):
+                left = leaving_from
+                if not next_page_is_here(max(0.0, left["until"] - time.monotonic())):
+                    left["step"].update({"page_ready": False, "navigation_pending": True})
+                    results.append({"type": typ, **_NAVIGATION_NOT_FINISHED, "outcome_unknown": not left["link"]})
+                    break
+                if left["step"].get("verification") != "download_started":
+                    page_settled = page_became_ready()
             if (
                 typ != "wait" and isinstance(following, dict)
                 and str(following.get("type") or "").lower() == "wait"
@@ -6326,11 +6466,13 @@ def _browser_act_locked(
                 elif typ == "wait":
                     if action.get("for") == "download":
                         wait_result = _download_wait(settings, action, previous_started_ms)
+                        if wait_result.get("matched"):
+                            leaving_from = None  # the click led to this file, not to a page
                     else:
                         wait_result = _wait_action(
                             settings,
                             browser,
-                            action,
+                            {**action, "_left_page": leaving_from["left_page"]} if leaving_from else action,
                             window_index,
                             tab_index,
                             url_baselines.get(position, initial_url),
@@ -6338,6 +6480,12 @@ def _browser_act_locked(
                         )
                     wait_result.pop("_compact_state", None)
                     internal_js_calls += int(wait_result.pop("_js_calls", 0))
+                    page_leaving = wait_result.pop("_page_leaving", None)
+                    if page_leaving is False:
+                        leaving_from = None
+                    elif page_leaving:
+                        # What this wait saw, it saw on the page the step before is leaving.
+                        wait_result["navigation_pending"] = True
                     if "_expect_for" in action:
                         wait_result["_expect_for"] = action["_expect_for"]
                         wait_result["_expect"] = action.get("_expect")
@@ -6449,6 +6597,8 @@ def _browser_act_locked(
             flush_pending()
         if pending:
             flush_pending()
+        if leaving_from is not None:
+            moved_page = False  # the state below is still the old page's
     except HTTPException as exc:
         tab_lost = _tab_loss_detail(exc)
         if tab_lost is None:

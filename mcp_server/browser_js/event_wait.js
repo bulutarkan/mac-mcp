@@ -4,19 +4,21 @@ function __mcpB64(obj){return btoa(unescape(encodeURIComponent(JSON.stringify(ob
 var spec=__SPEC__,s=__mcpState();
 if(!s.eventWaiters)s.eventWaiters=Object.create(null);
 var token='bw_'+s.pageToken+'_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,7);
-var w={token:token,done:false,result:null,event_count:0,fallback_ticks:0,started_at:Date.now(),last_signal_at:Date.now(),network_active:0,network_finished:0,cleanup:[]};
+var w={token:token,done:false,result:null,left_page:spec.left_page||'',event_count:0,fallback_ticks:0,started_at:Date.now(),last_signal_at:Date.now(),network_active:0,network_finished:0,cleanup:[]};
 s.eventWaiters[token]=w;
+// Reported only when the caller named the page its last step was leaving.
+function pageLeaving(){return w.left_page?__mcpStillLeaving(s,w.left_page):undefined;}
 function compact(){
   return {ok:true,type:'wait',for:spec.kind,matched:false,pending:true,wait_token:token,
     url:location.href,title:document.title,dom_revision:s.mutationRevision,
-    event_count:w.event_count,fallback_ticks:w.fallback_ticks};
+    event_count:w.event_count,fallback_ticks:w.fallback_ticks,page_leaving:pageLeaving()};
 }
 function stateResult(matched,settledBy,timedOut){
   return {ok:true,type:'wait',for:spec.kind,matched:!!matched,timed_out:!!timedOut,pending:false,
     wait_token:token,wait_strategy:'event_driven',settled_by:settledBy||null,
     duration_ms:Math.max(0,Date.now()-w.started_at),url:location.href,title:document.title,
     dom_revision:s.mutationRevision,event_count:w.event_count,fallback_ticks:w.fallback_ticks,
-    network_active:w.network_active,
+    network_active:w.network_active,page_leaving:pageLeaving(),
     // Requests that began before the wait are seen only when they finish: say what was watched.
     network_scope:spec.kind==='network_idle'?'from_wait_start':undefined,
     network_finished:spec.kind==='network_idle'?w.network_finished:undefined};
@@ -60,7 +62,7 @@ function condition(){
       }
       return false;
     }
-    if((spec.kind==='dom_stable'||spec.kind==='network_idle')&&__mcpLeaving(s))return false;
+    if((spec.kind==='dom_stable'||spec.kind==='network_idle')&&(__mcpLeaving(s)||pageLeaving()))return false;
     if(spec.kind==='dom_stable')return (Date.now()-w.last_signal_at)>=spec.stable_ms;
     if(spec.kind==='network_idle'){
       if(spec.content_settle&&contentSettled())return true;
@@ -96,7 +98,8 @@ var settleTimer=null;
 function scheduleStable(){
   if(spec.kind!=='dom_stable'&&spec.kind!=='network_idle')return;
   if(settleTimer)clearTimeout(settleTimer);
-  var delay=Math.max(1,spec.stable_ms-(Date.now()-w.last_signal_at));
+  // Quiet long enough and still not ready (a request running, a page not there yet): look again soon, not at once.
+  var left=spec.stable_ms-(Date.now()-w.last_signal_at),delay=left>0?left:100;
   settleTimer=setTimeout(evaluate,delay);
 }
 function evaluate(source){

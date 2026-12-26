@@ -40,7 +40,7 @@ for(var i=0;i<actions.length;i++){
       var shouldDefer=(type==='click'&&i===actions.length-1&&mayNavigate),activated=el,effectObserved=false,verification='no_immediate_effect';
       var beforeQuietMs=Math.max(0,Date.now()-Number(s.lastMutationAt||0));
       if(type==='double_click') activated=__mcpDoubleActivate(el);
-      else if(shouldDefer){__mcpWatchLeave(s);__mcpSoon(function(node){return function(){try{__mcpActivate(node);}catch(e){}};}(el));}
+      else if(shouldDefer){__mcpWatchLeave(s,el);__mcpSoon(function(node){return function(){try{__mcpActivate(node);}catch(e){}};}(el));}
       else activated=__mcpActivate(el);
       if(shouldDefer){verification='deferred_pending';}
       else{
@@ -50,6 +50,7 @@ for(var i=0;i<actions.length;i++){
       }
       var clickResult={index:i,type:type,element_id:a.element_id,ok:true,deferred:shouldDefer,activation_target:activated?__mcpId(activated,s):a.element_id,effect_observed:effectObserved,verification:verification,activation_trace:s.lastActivationTrace||null,_verify_revision:beforeRevision,_verify_url:beforeUrl,_verify_title:beforeTitle,_verify_state:beforeState,_verify_quiet_ms:beforeQuietMs};
       if(!effectObserved)clickResult.observe_again=true;
+      if(!shouldDefer&&__mcpLeaving(s))clickResult._leaving={left_page:__mcpLeftPage(s)};
       /* A link to another page: its answer is that page, not the first small change on this one. */
       var link=el.closest?el.closest('a[href]'):null;
       if(link&&/^https?:$/.test(link.protocol||'')&&!/^_?(blank|new)$/i.test(link.target||'')&&!link.hasAttribute('download')&&link.href.split('#')[0]!==String(beforeUrl).split('#')[0])clickResult._leads_away=true;

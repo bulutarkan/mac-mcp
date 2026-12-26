@@ -75,6 +75,17 @@ class BrowserDoChainTests(unittest.TestCase):
         self.assertEqual([{"type": "click", "error": "target_not_found", "selector": "a.x",
                            "message": "Nothing matches", "near_matches": near}], out["errors"])
 
+    def test_a_page_that_never_came_says_what_did_not_run(self) -> None:
+        out, _ = self._call(
+            {"actions": [{"type": "read"}, {"type": "click", "query": "B"}, {"type": "read"}]},
+            [_read("a"), {"type": "click", "ok": True, "page_ready": False, "navigation_pending": True},
+             {"type": "read", **agent._NAVIGATION_NOT_FINISHED}], ok=False)
+        self.assertFalse(out["ok"])
+        self.assertEqual("text of a", out["read"]["text"])
+        self.assertEqual([("read", "NAVIGATION_NOT_FINISHED")],
+                         [(row["type"], row["reason_code"]) for row in out["errors"]])
+        self.assertIn("Do not repeat the step before", out["errors"][0]["message"])
+
     def _opened(self, arguments: dict) -> dict:
         """The browser_open_url call a browser_do(url=...) makes."""
         done = {"ok": True, "actions": [_read("b")]}

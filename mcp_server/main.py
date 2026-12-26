@@ -232,6 +232,7 @@ BROWSER_ACT_DESCRIPTION = (
     "Targets may use stable element_id or semantic query/role/text_match, so element IDs are not always required. "
     "Chains across pages work too: a click or Enter that opens another page waits until that page is ready (page_ready), so later "
     "steps act there: [{type:'click', text_match:'Docs'}, {type:'click', text_match:'Pricing'}, {type:'read'}] is one call. "
+    "If that page has not come after 12 s, the rest does not run (navigation_not_finished): observe, then send the rest. "
     "When the batch ends on a new page without a read, changes lists its headings and first controls ('<element_id> <role> <text>'): act on them, no observe needed. "
     "Split into separate action groups only when an earlier action materially changes later controls and you must see them to choose the next target, stale-target or human-takeover risk requires re-observation, "
     "or a consequential step needs separate verification. Perform up to 20 browser actions in one MCP call. Supports click, type, async custom select, scroll, key and waits. "
@@ -2564,7 +2565,8 @@ def create_app():
                 final_title = item.get("title") or final_title
             if item.get("ok") is False or item.get("matched") is False:
                 errors.append({k: item.get(k) for k in (
-                    "type", "error", "reason_code", "for", "timed_out", "selector", "query", "message", "near_matches") if item.get(k) is not None})
+                    "type", "error", "reason_code", "for", "timed_out", "navigation_pending", "selector", "query", "message",
+                    "near_matches") if item.get(k) is not None})
         progress = result.get("progress") if isinstance(result.get("progress"), dict) else {}
         compact: Dict[str, Any] = {
             "ok": bool(result.get("ok")),

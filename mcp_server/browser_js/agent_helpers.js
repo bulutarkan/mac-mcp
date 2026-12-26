@@ -459,15 +459,28 @@ function __mcpLastNearChange(el){
   for(var j=list.length-1;j>=0;j--){var m=list[j];if(near(m.node))return m.at;for(var k=0;k<m.added.length;k++)if(near(m.added[k]))return m.at;}
   return 0;
 }
-/* A click or a key may leave this page. While the browser is on its way out, the old page is not the result. */
-function __mcpWatchLeave(s){try{var note=function(){s.leavingAt=Date.now();};window.addEventListener('beforeunload',note,{capture:true,once:true});
-  setTimeout(function(){try{window.removeEventListener('beforeunload',note,true);}catch(e){}},3000);}catch(e){}}
+/* A click or a key may leave this page. While the browser is on its way out, the old page is not the result.
+   leavingAt stays until the next click or key here: how long the next page takes says nothing about this one. */
+function __mcpWatchLeave(s,el){try{s.leavingAt=0;s.leavesOpen=false;
+  /* A mailto:, tel: or download link fires beforeunload too, and this page stays. */
+  var link=el&&el.closest?el.closest('a[href]'):null;s.leavesOpen=!!(link&&(link.hasAttribute('download')||!/^(https?|file|about|blob|data):$/.test(link.protocol||'')));
+  var note=function(){s.leavingAt=Date.now();};
+  /* A form the page did not take over is sent by the browser, also when the page first shows "Saving...". */
+  var sent=function(ev){try{var f=ev.target,b=ev.submitter;if(ev.defaultPrevented)return;
+    var how=String((b&&b.getAttribute('formmethod'))||f.getAttribute('method')||'').toLowerCase(),to=String((b&&b.getAttribute('formtarget'))||f.getAttribute('target')||'').toLowerCase(),at=String((b&&b.getAttribute('formaction'))||f.getAttribute('action')||'');
+    if(how!=='dialog'&&(!to||to==='_self'||to==='_top'||to==='_parent')&&!/^\s*javascript:/i.test(at))note();}catch(e){}};
+  window.addEventListener('beforeunload',note,{capture:true,once:true});window.addEventListener('submit',sent,false);
+  setTimeout(function(){try{window.removeEventListener('beforeunload',note,true);window.removeEventListener('submit',sent,false);}catch(e){}},3000);}catch(e){}}
 function __mcpLeaving(s){return !!s.leavingAt&&Date.now()-s.leavingAt<3000;}
+/* The page a step is leaving, for the server to tell it from the next one; null when no page is to come. */
+function __mcpLeftPage(s){return s.leavingAt&&!s.leavesOpen?s.pageToken:null;}
+/* Still that page, with the next one on its way. */
+function __mcpStillLeaving(s,page){return !!page&&page===s.pageToken&&!!s.leavingAt;}
 /* Run after the current script has answered. A hidden tab holds timers back for up to a second; a message is not held. */
 function __mcpSoon(fn){try{var ch=new MessageChannel();ch.port1.onmessage=function(){ch.port1.close();fn();};ch.port2.postMessage(0);}catch(e){setTimeout(fn,0);}}
 function __mcpActivate(el){
   if(__mcpActivationAmbiguous(el))throw new Error('ambiguous_activation_target');
-  __mcpState().lastActivationAt=Date.now();__mcpWatchLeave(__mcpState());
+  __mcpState().lastActivationAt=Date.now();__mcpWatchLeave(__mcpState(),el);
   el=__mcpActivationTarget(el);if(!el)throw new Error('element_not_found');if(el.disabled===true||el.getAttribute('aria-disabled')==='true')throw new Error('element_disabled');__mcpScrollIntoView(el);
   var s=__mcpState(),win=__mcpOwnerWindow(el),trace={mode:'synthetic_dom',target_click_seen:false,window_click_seen:false,click_is_trusted:null,click_default_prevented:null,dispatch_canceled:[]};__mcpStartActionNetworkProbe(s,trace);
   var targetRecorder=function(ev){trace.target_click_seen=true;trace.click_is_trusted=!!ev.isTrusted;};

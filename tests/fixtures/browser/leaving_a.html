@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Page A</title></head>
+<body>
+<!-- /slow/<ms>/<page> answers after that delay: until then the browser still shows, and runs scripts in, this page. -->
+<main>
+  <h1>Page A</h1>
+  <nav>
+    <a href="leaving_b.html">Quick next</a>
+    <a href="/slow/2500/leaving_b.html">Medium next</a>
+    <a href="/slow/6000/leaving_b.html">Slow next</a>
+    <a href="/slow/7500/leaving_b.html">Very slow next</a>
+    <a href="/slow/30000/leaving_b.html">Endless next</a>
+    <a href="leaving_b.html?hanging-image">Image next</a>
+    <a href="/download/report.csv">Get report</a>
+    <a href="/route/two" id="route">App route</a>
+  </nav>
+  <form action="/slow/6000/leaving_b.html"><input name="q" aria-label="Search words"><button type="submit">Submit form</button></form>
+  <form action="/slow/6000/leaving_b.html" id="saving"><button>Save order</button></form>
+  <form action="/nowhere" id="ajax"><button>Add note</button></form>
+  <button type="button" id="del">Delete item</button>
+  <p id="status">ready</p>
+</main>
+<div style="height:3000px"></div>
+<footer><i id="clock" data-n="0"></i></footer>
+<script>
+const status = document.getElementById('status');
+localStorage.removeItem('deleted');
+document.getElementById('del').onclick = () => {
+  localStorage.setItem('deleted', (localStorage.getItem('deleted') || '') + 'A');
+  status.textContent = 'deleted on A';
+};
+document.getElementById('route').onclick = (event) => {
+  event.preventDefault();
+  setTimeout(() => { history.pushState({}, '', '/route/two'); document.querySelector('h1').textContent = 'Route two'; }, 150);
+};
+document.getElementById('saving').onsubmit = () => { document.querySelector('#saving button').textContent = 'Saving...'; };
+document.getElementById('ajax').onsubmit = (event) => { event.preventDefault(); status.textContent = 'note added'; };
+if (location.search === '?ticking') setInterval(() => { document.getElementById('clock').dataset.n = Date.now(); }, 100);
+</script>
+</body>
+</html>

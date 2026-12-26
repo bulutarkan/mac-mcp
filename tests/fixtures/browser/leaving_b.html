@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Page B</title></head>
+<body>
+<main>
+  <h1>Page B</h1>
+  <button type="button" id="del">Delete item</button>
+  <p id="status">ready</p>
+</main>
+<script>
+document.getElementById('del').onclick = () => {
+  localStorage.setItem('deleted', (localStorage.getItem('deleted') || '') + 'B');
+  document.getElementById('status').textContent = 'deleted on B';
+};
+if (location.search === '?hanging-image') {
+  const image = new Image(10, 10);
+  image.src = '/slow/20000/none.png';
+  document.querySelector('main').append(image);
+}
+</script>
+</body>
+</html>
