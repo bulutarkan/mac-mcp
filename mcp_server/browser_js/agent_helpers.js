@@ -461,7 +461,7 @@ function __mcpLastNearChange(el){
 }
 /* A click or a key may leave this page. While the browser is on its way out, the old page is not the result.
    leavingAt stays until the next click or key here: how long the next page takes says nothing about this one. */
-function __mcpWatchLeave(s,el){try{s.leavingAt=0;s.leavesOpen=false;
+function __mcpWatchLeave(s,el){try{s.leavingAt=0;s.leavesOpen=false;if(s.leaveStop)s.leaveStop();
   /* A mailto:, tel: or download link fires beforeunload too, and this page stays. */
   var link=el&&el.closest?el.closest('a[href]'):null;s.leavesOpen=!!(link&&(link.hasAttribute('download')||!/^(https?|file|about|blob|data):$/.test(link.protocol||'')));
   var note=function(){s.leavingAt=Date.now();};
@@ -469,13 +469,42 @@ function __mcpWatchLeave(s,el){try{s.leavingAt=0;s.leavesOpen=false;
   var sent=function(ev){try{var f=ev.target,b=ev.submitter;if(ev.defaultPrevented)return;
     var how=String((b&&b.getAttribute('formmethod'))||f.getAttribute('method')||'').toLowerCase(),to=String((b&&b.getAttribute('formtarget'))||f.getAttribute('target')||'').toLowerCase(),at=String((b&&b.getAttribute('formaction'))||f.getAttribute('action')||'');
     if(how!=='dialog'&&(!to||to==='_self'||to==='_top'||to==='_parent')&&!/^\s*javascript:/i.test(at))note();}catch(e){}};
-  window.addEventListener('beforeunload',note,{capture:true,once:true});window.addEventListener('submit',sent,false);
-  setTimeout(function(){try{window.removeEventListener('beforeunload',note,true);window.removeEventListener('submit',sent,false);}catch(e){}},3000);}catch(e){}}
+  /* The same for a script that opens a mail app or saves a file, where the browser says what it is opening. */
+  var to=function(ev){try{if(ev.destination.sameDocument)return;s.leavesOpen=ev.downloadRequest!=null||!/^(https?|file|about|blob|data):/.test(String(ev.destination.url||''));}catch(e){}};
+  var nav=window.navigation&&window.navigation.addEventListener?window.navigation:null;
+  /* They stay until the next click or key here: a script may take its time before it opens the next page. */
+  window.addEventListener('beforeunload',note,true);window.addEventListener('submit',sent,false);if(nav)nav.addEventListener('navigate',to);
+  /* "Saved. Taking you back...": a timer the page sets after a click or key, whose code opens another page. Only its
+     end is noted; the timer itself runs as the page set it. The page has its own setTimeout back after 3 seconds. */
+  function noteTimers(){
+    var own=[],set=window.setTimeout,on=true;s.goingTimers=own;
+    if(typeof set!=='function')return function(){};
+    var opens=/\blocation\s*(?:=(?!=)|\.\s*(?:href\s*=(?!=)|(?:assign|replace|reload)\s*\())|\.\s*(?:submit|requestSubmit)\s*\(/;
+    var noted=function(fn,wait){
+      var args=Array.prototype.slice.call(arguments);
+      try{
+        var ms=Math.max(0,Number(wait)||0);
+        if(on&&ms<=10000&&opens.test(String(typeof fn==='function'?Function.prototype.toString.call(fn):fn).slice(0,4000))){
+          var mark={until:Date.now()+ms+1500};own.push(mark);
+          if(typeof fn==='function')args[0]=function(){try{return fn.apply(this,arguments);}finally{mark.until=Date.now()+250;}};
+        }
+      }catch(e){}
+      return set.apply(this===undefined?window:this,args);
+    };
+    var back=function(){on=false;try{if(window.setTimeout===noted)window.setTimeout=set;}catch(e){}};
+    window.setTimeout=noted;set.call(window,back,3000);
+    return back;
+  }
+  s.timerGoes=function(){var now=Date.now();return (s.goingTimers||[]).some(function(t){return now<t.until;});};
+  var timersBack=noteTimers();
+  s.leaveStop=function(){s.leaveStop=null;try{window.removeEventListener('beforeunload',note,true);window.removeEventListener('submit',sent,false);if(nav)nav.removeEventListener('navigate',to);}catch(e){}timersBack();};
+  /* Back through the browser history, this page is not being left any more. */
+  if(!s.leaveShown){s.leaveShown=true;window.addEventListener('pageshow',function(ev){if(ev.persisted){s.leavingAt=0;s.goingTimers=[];}});}}catch(e){}}
 function __mcpLeaving(s){return !!s.leavingAt&&Date.now()-s.leavingAt<3000;}
 /* The page a step is leaving, for the server to tell it from the next one; null when no page is to come. */
 function __mcpLeftPage(s){return s.leavingAt&&!s.leavesOpen?s.pageToken:null;}
 /* Still that page, with the next one on its way. */
-function __mcpStillLeaving(s,page){return !!page&&page===s.pageToken&&!!s.leavingAt;}
+function __mcpStillLeaving(s,page){return !!page&&page===s.pageToken&&(!!s.leavingAt||!!(s.timerGoes&&s.timerGoes()));}
 /* Run after the current script has answered. A hidden tab holds timers back for up to a second; a message is not held. */
 function __mcpSoon(fn){try{var ch=new MessageChannel();ch.port1.onmessage=function(){ch.port1.close();fn();};ch.port2.postMessage(0);}catch(e){setTimeout(fn,0);}}
 function __mcpActivate(el){

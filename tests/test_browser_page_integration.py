@@ -1193,6 +1193,99 @@ class BrowserPageIntegrationTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 3)
         self.assertEqual("A", self.deleted_on(tools))
 
+    # The page's own script opens the next page: the click shows an effect at once, and the browser leaves after it.
+
+    def test_the_step_after_a_script_that_opens_a_page_waits_for_that_page(self) -> None:
+        for query in ("Go now", "Go later", "Save then go", "Go quietly"):
+            with self.subTest(query):
+                out = self.assert_acts_on_b("leaving_js.html", query, page_ready=True, outcome="page_reacted")
+                self.assertNotIn("navigation_pending", out["actions"][0])
+
+    def test_reading_and_filling_after_a_script_that_opens_a_page_is_the_new_page(self) -> None:
+        for query in ("Go now", "Go later"):
+            with self.subTest(query):
+                tools = self.safari_like("leaving_js.html")
+                out = tools.act([{"type": "click", "query": query}, {"type": "read"}])
+                self.assertTrue(out["ok"], out)
+                self.assertIn("Page B", json.dumps(out["actions"][1]))
+                self.assertNotIn("Go quietly", json.dumps(out["actions"][1]))
+                self.assertEqual("Page B", out["state"]["title"])
+
+    def test_the_state_after_a_last_click_is_the_page_its_script_opens(self) -> None:
+        tools = self.safari_like("leaving_js.html")
+        out = tools.act([{"type": "click", "query": "Go later"}])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual("Page B", out["state"]["title"])
+        self.assertTrue(out["actions"][0]["page_ready"])
+
+        tools = self.safari_like("leaving_js.html")
+        started = time.monotonic()
+        out = tools.act([{"type": "click", "query": "Go now"}])
+        self.assertTrue(out["ok"], out)
+        self.assertLess(time.monotonic() - started, 9)
+        self.assertEqual("Page A", out["state"]["title"], "not there within the wait of a last step")
+        self.assertEqual((False, True), (out["actions"][0]["page_ready"], out["actions"][0]["navigation_pending"]))
+
+    def test_nothing_runs_when_the_page_a_script_opens_never_comes(self) -> None:
+        for step in ({"type": "click", "query": "Delete item"}, {"type": "read"},
+                     {"type": "key", "key": "Enter", "query": "Delete item"}):
+            with self.subTest(step["type"]):
+                tools = self.safari_like("leaving_js.html")
+                started = time.monotonic()
+                with patch.object(agent, "_NAVIGATION_WAIT_S", 4.0):
+                    out = tools.act([{"type": "click", "query": "Go endless"}, step, {"type": "read"}])
+                self.assertLess(time.monotonic() - started, 12)
+                self.assertFalse(out["ok"])
+                self.assertEqual("NAVIGATION_NOT_FINISHED", out["reason_code"])
+                self.assertEqual(2, len(out["actions"]), "the steps after it are left alone")
+                self.assertEqual((True, step["type"]), (out["actions"][1]["not_run"], out["actions"][1]["type"]))
+                self.assertEqual((False, True), (out["actions"][0]["page_ready"], out["actions"][0]["navigation_pending"]))
+                self.assertIsNone(self.deleted_on(tools), "nothing ran on the page being left")
+
+    def test_a_wait_the_caller_asks_for_after_such_a_click_is_still_followed_by_the_new_page(self) -> None:
+        tools = self.safari_like("leaving_js.html")
+        out = tools.act([{"type": "click", "query": "Go later"}, {"type": "wait", "for": "text", "text": "working"},
+                         {"type": "click", "query": "Delete item"}])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual("B", self.deleted_on(tools))
+
+    def test_a_script_that_stays_on_its_page_is_not_a_navigation(self) -> None:
+        for query, limit_s in (("Show toast", 3), ("Change mind", 6), ("Export table", 3), ("Mail us", 6)):
+            with self.subTest(query):
+                tools = self.safari_like("leaving_js.html")
+                started = time.monotonic()
+                out = tools.act([{"type": "click", "query": query}, {"type": "click", "query": "Delete item"}])
+                self.assertTrue(out["ok"], out)
+                self.assertLess(time.monotonic() - started, limit_s)
+                self.assertNotIn("navigation_pending", out["actions"][0])
+                self.assertNotIn(out["actions"][0]["verification"], ("async_navigation", "page_opened"))
+                self.assertEqual("A", self.deleted_on(tools))
+
+    def test_a_file_a_script_downloads_is_not_a_page_to_wait_for(self) -> None:
+        tools = self.safari_like("leaving_js.html")
+        tools.settings = dataclasses.replace(tools.settings, download_dir=self.downloads)
+        started = time.monotonic()
+        out = tools.act([{"type": "click", "query": "Prepare report"}, {"type": "click", "query": "Delete item"},
+                         {"type": "click", "query": "Delete item"}])
+        self.assertTrue(out["ok"], out)
+        self.assertLess(time.monotonic() - started, 6)
+        self.assertEqual("download_started", out["actions"][0]["verification"])
+        self.assertEqual("AA", self.deleted_on(tools))
+        out = tools.act([{"type": "click", "query": "Delete item"}, {"type": "click", "query": "Delete item"}])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual("AAAA", self.deleted_on(tools))
+
+    def test_watching_for_a_navigation_leaves_the_pages_own_timers_alone(self) -> None:
+        tools = self.safari_like("leaving_js.html")
+        tools.page.js("window.ownTimer=window.setTimeout;window.seen=[];1")
+        out = tools.act([{"type": "click", "query": "Show toast"}])
+        self.assertTrue(out["ok"], out)
+        tools.page.js("window.setTimeout(function(a,b){window.seen.push(this===window,a,b)},10,'x',2);1")
+        time.sleep(0.3)
+        self.assertEqual([True, "x", 2], json.loads(tools.page.js("JSON.stringify(window.seen)")))
+        time.sleep(4)
+        self.assertTrue(tools.page.js("window.setTimeout===window.ownTimer"), "the page has its own function back")
+
     # browser_upload_artifact against a page that reacts to the file like real sites do. Only what a headless
     # browser has no equivalent for is replaced: the native Open panel (the file is set the way the browser
     # itself does it, events included) and the window and focus handling.

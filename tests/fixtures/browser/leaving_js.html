@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Page A</title></head>
+<body>
+<!-- Buttons whose script opens the next page itself, at once or later, and buttons that only look like it. -->
+<main>
+  <h1>Page A</h1>
+  <button type="button" id="now">Go now</button>
+  <button type="button" id="later">Go later</button>
+  <button type="button" id="silent">Go quietly</button>
+  <button type="button" id="saved">Save then go</button>
+  <button type="button" id="endless">Go endless</button>
+  <button type="button" id="cancelled">Change mind</button>
+  <button type="button" id="toast">Show toast</button>
+  <button type="button" id="report">Prepare report</button>
+  <button type="button" id="blob">Export table</button>
+  <button type="button" id="mail">Mail us</button>
+  <button type="button" id="del">Delete item</button>
+  <p id="status">ready</p>
+</main>
+<script>
+const status = document.getElementById('status');
+const on = (id, run) => { document.getElementById(id).onclick = run; };
+localStorage.removeItem('deleted');
+on('del', () => {
+  localStorage.setItem('deleted', (localStorage.getItem('deleted') || '') + 'A');
+  status.textContent = 'deleted on A';
+});
+on('now', () => { status.textContent = 'leaving'; location.href = '/slow/6000/leaving_b.html'; });
+on('later', () => { status.textContent = 'working'; setTimeout(() => { location.href = 'leaving_b.html'; }, 2500); });
+on('silent', () => { setTimeout(() => { location.assign('leaving_b.html'); }, 2500); });
+on('saved', async () => {
+  status.textContent = 'saving';
+  await fetch('leaving_b.html');
+  status.textContent = 'saved';
+  setTimeout(function () { window.location.replace('leaving_b.html'); }, 1500);
+});
+on('endless', () => { status.textContent = 'leaving'; location.href = '/slow/30000/leaving_b.html'; });
+on('cancelled', () => {
+  let stay = false;
+  status.textContent = 'going soon';
+  setTimeout(() => { if (!stay) location.href = 'leaving_b.html'; }, 1500);
+  setTimeout(() => { stay = true; status.textContent = 'staying'; }, 300);
+});
+on('toast', () => { status.textContent = 'saved'; setTimeout(() => { status.textContent = 'ready'; }, 5000); });
+on('report', () => { status.textContent = 'preparing'; location.href = '/download/report.csv'; });
+on('blob', () => {
+  status.textContent = 'exported';
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob(['a,b\n1,2\n'], { type: 'text/csv' }));
+  link.download = 'table.csv';
+  link.click();
+});
+on('mail', () => { status.textContent = 'opening mail'; location.href = 'mailto:nobody@example.invalid'; });
+</script>
+</body>
+</html>

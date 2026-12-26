@@ -289,6 +289,68 @@ def _decode_js_payload(raw: Dict[str, Any]) -> Dict[str, Any]:
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, f"Could not decode browser payload: {exc}") from exc
 
 
+# Whether the page is on its way out: the browser said so, or a timer that opens another page is still to run.
+_LEAVING_TEST_JS = (
+    "(function(g){var n=Date.now();return !!g&&((!!g.leavingAt&&!g.leavesOpen)"
+    "||(g.goingTimers||[]).some(function(t){return n<t.until;}));})"
+)
+
+
+class _PageStillLeaving(Exception):
+    """The page this step was meant for has not come; result is what the caller gets for the step."""
+
+    def __init__(self, result: Dict[str, Any]) -> None:
+        super().__init__("navigation_not_finished")
+        self.result = result
+
+
+class _LeavingGuard:
+    """Keeps the step after a click or key off the page that click or key is leaving.
+
+    The page's own script may open the next page after the click has shown its effect, so the click's result cannot
+    say that it does. The step's own first script looks instead, in the same call: on a page being left it does
+    nothing and names that page, and arrive() waits for the next one. A script that acts turns this off, because
+    what follows it checks that same step.
+    """
+
+    def __init__(self) -> None:
+        self.on = False
+        self.acted = False
+        self.failed: Optional[_PageStillLeaving] = None
+        self.arrive: Optional[Callable[[str, Any], Any]] = None
+
+    def arm(self, on: bool) -> None:
+        if self.failed is not None:
+            raise self.failed
+        self.on, self.acted = on, False
+
+    def run(self, js: str, target: Any, send: Callable[[str, Any], Dict[str, Any]]) -> Dict[str, Any]:
+        if self.failed is not None:
+            raise self.failed
+        script = js.strip().rstrip(";")
+        out = send(
+            f"(function(){{var g=window.__macMcpBrowserAgent;if({_LEAVING_TEST_JS}(g))"
+            f"return btoa(JSON.stringify({{ok:true,_leaving_page:g.pageToken}}));return (\n{script}\n);}})()",
+            target,
+        )
+        left_page = out.get("_leaving_page")
+        if left_page and self.arrive is not None:
+            self.on = False
+            try:
+                target = self.arrive(str(left_page), target)
+            except _PageStillLeaving as exc:
+                self.failed = exc
+                raise
+            self.on = True
+            out = send(js, target)
+        if self.acted:
+            if out.get("fused") and not out.get("ready"):
+                self.acted = False  # the target was not ready: nothing was done yet
+            else:
+                self.on = False
+        return out
+
+
 def _run_json_js(
     settings: Settings,
     browser: str,
@@ -297,6 +359,24 @@ def _run_json_js(
     tab_index: Optional[int] = None,
     tab_handle: Optional[str] = None,
     prevalidated_target: Optional[browser_tabs.TabTarget] = None,
+) -> Dict[str, Any]:
+    def send(script: str, target: Optional[browser_tabs.TabTarget]) -> Dict[str, Any]:
+        return _send_json_js(settings, browser, script, window_index, tab_index, tab_handle, target)
+
+    guard: Optional[_LeavingGuard] = getattr(_TRANSPORT, "leaving_guard", None)
+    if guard is None or not (guard.on or guard.failed):
+        return send(js, prevalidated_target)
+    return guard.run(js, prevalidated_target, send)
+
+
+def _send_json_js(
+    settings: Settings,
+    browser: str,
+    js: str,
+    window_index: int,
+    tab_index: Optional[int],
+    tab_handle: Optional[str],
+    prevalidated_target: Optional[browser_tabs.TabTarget],
 ) -> Dict[str, Any]:
     # Internal semantic reads/actions already execute under their outer operation's
     # tab lease. Keep ordinary calls non-mutating so delegated agents may still
@@ -2359,12 +2439,12 @@ def _element_effect_state_js(element_id: str) -> str:
 {_browser_state_bootstrap()}
 function __mcpB64(obj){{return btoa(unescape(encodeURIComponent(JSON.stringify(obj))));}}
 var s=__mcpState(),el=__mcpRecoverElement({eid},s);
-if(!el) return __mcpB64({{ok:true,connected:false,related_mutation:null,url:location.href,title:document.title,leaving:__mcpLeaving(s),left_page:__mcpLeftPage(s),dom_revision:s.mutationRevision,modal_fingerprint:__mcpModalEffectFingerprint(),activation_network_count:Number(s.lastActivationTrace&&s.lastActivationTrace.network_count||0),activation_trace:s.lastActivationTrace||null}});
+if(!el) return __mcpB64({{ok:true,connected:false,related_mutation:null,url:location.href,title:document.title,leaving:__mcpLeaving(s),left_page:__mcpLeftPage(s),going:!!(s.timerGoes&&s.timerGoes()),dom_revision:s.mutationRevision,modal_fingerprint:__mcpModalEffectFingerprint(),activation_network_count:Number(s.lastActivationTrace&&s.lastActivationTrace.network_count||0),activation_trace:s.lastActivationTrace||null}});
 var tag=String(el.tagName||'').toLowerCase(),role=__mcpRole(el),value='',text='';
 try{{value=('value' in el)?__mcpSafeValue(el):'';}}catch(e){{}}
 try{{if(!value&&(el.isContentEditable||role==='textbox'||role==='searchbox'))text=String(el.textContent||'');}}catch(e){{}}
 var focused=false;try{{focused=!!(el.ownerDocument&&el.ownerDocument.activeElement===el);}}catch(e){{}}
-return __mcpB64({{ok:true,connected:!!el.isConnected,related_mutation:__mcpRelatedMutation(el,Number(s.lastActivationAt||0)),url:location.href,title:document.title,leaving:__mcpLeaving(s),left_page:__mcpLeftPage(s),dom_revision:s.mutationRevision,tag:tag,role:role,value:value,text:text,
+return __mcpB64({{ok:true,connected:!!el.isConnected,related_mutation:__mcpRelatedMutation(el,Number(s.lastActivationAt||0)),url:location.href,title:document.title,leaving:__mcpLeaving(s),left_page:__mcpLeftPage(s),going:!!(s.timerGoes&&s.timerGoes()),dom_revision:s.mutationRevision,tag:tag,role:role,value:value,text:text,
 checked:typeof el.checked==='boolean'?!!el.checked:null,aria_expanded:el.getAttribute('aria-expanded'),aria_selected:el.getAttribute('aria-selected'),aria_pressed:el.getAttribute('aria-pressed'),aria_checked:el.getAttribute('aria-checked'),class_name:String(el.className||''),focused:focused,modal_fingerprint:__mcpModalEffectFingerprint(),activation_network_count:Number(s.lastActivationTrace&&s.lastActivationTrace.network_count||0),activation_trace:s.lastActivationTrace||null}});
 }})()'''
 
@@ -2560,6 +2640,8 @@ def _dom_key_action(
         elif (before_revision is not None and post.get("dom_revision") != before_revision
               and post.get("related_mutation") is not False):
             result.update({"effect_observed": True, "verification": "dom_mutated"})
+        elif post.get("going"):
+            result.update({"effect_observed": True, "verification": "navigation_scheduled"})
         if result["effect_observed"]:
             compact_state = post
             break
@@ -3047,6 +3129,11 @@ def _verified_dom_action(
                     if follow_deadline is None:
                         # A link inside a one-page app changes the address a moment after its first requests.
                         follow_deadline = time.perf_counter() + _LINK_FOLLOW_S
+                elif post.get("going"):
+                    # Nothing shows yet, but the click started a timer that opens another page.
+                    result.update({"effect_observed": True, "verification": "navigation_scheduled"})
+                    result.pop("observe_again", None)
+                    break
             except HTTPException:
                 # Navigation can drop the old document while the click takes effect, but so can a lost
                 # bridge or a timeout: only another URL afterwards counts as the click's effect (#391).
@@ -3241,8 +3328,17 @@ def _page_leaving_js(left_page: str) -> str:
     page = json.dumps(str(left_page or ""))
     return f'''(function(){{
 var s=window.__macMcpBrowserAgent;
-return btoa(JSON.stringify({{ok:true,page_leaving:!!(s&&s.pageToken==={page}&&s.leavingAt)}}));
+var same=!!s&&s.pageToken==={page};
+return btoa(JSON.stringify({{ok:true,same_page:same,page_leaving:same&&(!!s.leavingAt||{_LEAVING_TEST_JS}(s))}}));
 }})()'''
+
+
+# A file came, not a page: this page stays.
+_STAYS_JS = (
+    "(function(){var s=window.__macMcpBrowserAgent;if(s){s.leavingAt=0;s.goingTimers=[];}"
+    "return btoa('{\"ok\":true}');})()"
+)
+_NOTHING_JS = "btoa('{\"ok\":true}')"
 
 
 def _event_wait_result(result: Dict[str, Any], *, js_calls: int, started: float) -> Dict[str, Any]:
@@ -4896,7 +4992,7 @@ _EXPECT_DOWNLOAD_TIMEOUT_S = 60.0
 # a network request is not a submission. These need a check (expect) to be confirmed.
 _REACTED_VERIFICATIONS = frozenset({
     "state_changed", "dom_mutated", "async_state_changed", "async_dom_mutated", "async_network_activity",
-    "async_navigation", "navigation_started",
+    "async_navigation", "navigation_started", "navigation_scheduled",
 })
 _UNCONFIRMED_VERIFICATIONS = frozenset({
     "editor_model_unconfirmed", "dom_text_only", "editor_pending", "deferred_pending", "focus_settling",
@@ -5355,6 +5451,7 @@ def _browser_act_impl(
             b, tab_handle, window_index, tab_index, allow_rebind=read_only, mutation=not read_only,
         ) as target:
             started = True
+            _TRANSPORT.leaving_guard = _LeavingGuard()
             result = _browser_act_locked(
                 settings=settings,
                 browser=target.browser,
@@ -5379,6 +5476,9 @@ def _browser_act_impl(
         if not started:
             mark_not_executed(exc)
         raise
+    finally:
+        if started:
+            _TRANSPORT.leaving_guard = None
 
 
 def _browser_act_locked(
@@ -5420,10 +5520,12 @@ def _browser_act_locked(
     internal_js_calls = 0
     current_observation_id = observation_id
     delegated_transaction = delegated_agent_identity() is not None
+    guard: _LeavingGuard = getattr(_TRANSPORT, "leaving_guard", None) or _LeavingGuard()
 
     def revalidate_mutation(
         action_type: str,
     ) -> Tuple[Optional[browser_tabs.TabTarget], Optional[Dict[str, Any]]]:
+        guard.acted = True  # the next script acts; those after it check that same step
         if not delegated_transaction:
             # The owner may take the tab over mid-batch (#124): no caller acts on it after that.
             taken = owner_takeover_block(tab_handle)
@@ -6124,6 +6226,7 @@ def _browser_act_locked(
                 leaving_from["step"].update({"verification": "download_started", "page_ready": True})
                 leaving_from["step"].pop("navigation_pending", None)
                 moved_page = False
+                _run_json_js(settings, browser, _STAYS_JS, window_index, tab_index, tab_handle)
                 break
             remaining = deadline - time.monotonic()
             if _next_page_came(settings, browser, leaving_from["left_page"], max(0.0, min(1.0, remaining)),
@@ -6184,6 +6287,48 @@ def _browser_act_locked(
         if following is not None:
             _ensure_visual_companion(settings, browser, window_index, tab_index, tab_handle, force=True)
 
+    # The last click, key or field change that worked: the one a page that is on its way out belongs to.
+    last_change: Optional[Dict[str, Any]] = None
+    # The next page came after this step found its target, so that target was an element of the page before.
+    target_page_left = False
+
+    def new_page_arrives(left_page: str, target: Any, wait_s: Optional[float] = None) -> Any:
+        """The step about to run found its page on its way out: wait for the next one, or end the batch here."""
+        nonlocal leaving_from, moved_page, read_since_move, internal_js_calls, target_page_left
+        assert last_change is not None
+        step, moved_before = last_change["step"], (moved_page, read_since_move)
+        leaving_from = {"left_page": left_page, "step": step, "link": False, "since_ms": last_change["since_ms"]}
+        moved_page, read_since_move = True, False
+        if not next_page_is_here(_NAVIGATION_WAIT_S if wait_s is None else wait_s):
+            step.update({"page_ready": False, "navigation_pending": True, "observe_again": True})
+            raise _PageStillLeaving({
+                "type": in_flight[0] if in_flight else typ, **_NAVIGATION_NOT_FINISHED, "outcome_unknown": True,
+            })
+        if step.get("verification") != "download_started":
+            still = _run_json_js(settings, browser, _page_leaving_js(left_page), window_index, tab_index, tab_handle)
+            internal_js_calls += 1
+            if still.get("same_page"):
+                moved_page, read_since_move = moved_before  # the timer ran and opened nothing
+            else:
+                target_page_left = True
+                step["page_ready"] = page_became_ready()
+                if step.get("type") in {"click", "double_click", "key"}:
+                    step["verification"] = "async_navigation"
+                _ensure_visual_companion(settings, browser, window_index, tab_index, tab_handle, force=True)
+        if target is None:
+            return None
+        fresh_target, blocked = revalidate_mutation(typ)
+        if blocked is not None:
+            raise _PageStillLeaving(blocked)
+        return fresh_target
+
+    guard.arrive = new_page_arrives
+
+    def page_is_not_being_left() -> None:
+        """For a step that acts without a script of its own to look first."""
+        if guard.on:
+            _run_json_js(settings, browser, _NOTHING_JS, window_index, tab_index, tab_handle)
+
     tab_lost: Optional[Dict[str, Any]] = None
     typ = ""
     # When each action began (epoch ms): expect download matches files from the start of its action.
@@ -6195,6 +6340,11 @@ def _browser_act_locked(
         for position, action in enumerate(actions):
             if not isinstance(action, dict):
                 raise HTTPException(status.HTTP_400_BAD_REQUEST, "Each action must be an object.")
+            guard.arm(False)
+            if results and results[-1].get("type") in _MUTATING_RESULT_TYPES and (
+                results[-1].get("ok") or results[-1].get("error") == "action_no_effect"
+            ):
+                last_change = {"step": results[-1], "since_ms": action_started_ms}
             previous_started_ms, action_started_ms = action_started_ms, int(time.time() * 1000)
             typ = str(action.get("type") or "").lower().replace("-", "_")
             following = actions[position + 1] if position + 1 < len(actions) else None
@@ -6206,6 +6356,7 @@ def _browser_act_locked(
                     break
                 if left["step"].get("verification") != "download_started":
                     page_settled = page_became_ready()
+            guard.arm(last_change is not None and typ not in {"wait", "dialog"})
             if (
                 typ != "wait" and isinstance(following, dict)
                 and str(following.get("type") or "").lower() == "wait"
@@ -6290,6 +6441,7 @@ def _browser_act_locked(
                 typ == "scan" and not action.get("element_id") and _has_locator(action)
             ):
                 work_action, resolved_target = resolve_target(action)
+                target_page_left = False
                 if isinstance(resolved_target, dict) and resolved_target.get("ok") is False:
                     results.append({"type": typ, **resolved_target})
                     break
@@ -6326,7 +6478,10 @@ def _browser_act_locked(
                         mutation_dispatched = dispatched_before
                     rebind = (
                         _stale_target_locator(browser, tab_handle, action, action_result)
-                        if resolved_target is None else None
+                        if resolved_target is None
+                        # Found by the caller's locator, on the page before: the same locator finds it on this one.
+                        else _stale_target_locator(browser, tab_handle, work_action, action_result)
+                        if target_page_left and _has_locator(work_action) else None
                     )
                     if rebind is not None:
                         relocated, rebind_via = rebind
@@ -6336,7 +6491,8 @@ def _browser_act_locked(
                         retry_action, retry_target = (
                             (relocated, None) if rebind_via == "observed_identity_not_unique" else resolve_target(relocated)
                         )
-                        refusal = _stale_rebind_refusal(action, rebind_via, retry_target)
+                        stale_id = work_action.get("element_id")
+                        refusal = _stale_rebind_refusal(work_action, rebind_via, retry_target)
                         if refusal is not None:
                             results.append({"type": typ, **refusal})
                             break
@@ -6353,7 +6509,7 @@ def _browser_act_locked(
                         if action_result.get("no_side_effect"):
                             mutation_dispatched = dispatched_before
                         action_result["re_resolved"] = {
-                            "stale_element_id": action.get("element_id"),
+                            "stale_element_id": stale_id,
                             "reason_code": stale_result.get("reason_code"),
                             **({"via": rebind_via} if rebind_via != "caller_locator" else {}),
                         }
@@ -6468,6 +6624,8 @@ def _browser_act_locked(
                         wait_result = _download_wait(settings, action, previous_started_ms)
                         if wait_result.get("matched"):
                             leaving_from = None  # the click led to this file, not to a page
+                            _run_json_js(settings, browser, _STAYS_JS, window_index, tab_index, tab_handle)
+                            internal_js_calls += 1
                     else:
                         wait_result = _wait_action(
                             settings,
@@ -6518,6 +6676,7 @@ def _browser_act_locked(
                     key_mode = str(action.get("input_mode") or "auto").strip().lower()
                     if key_mode == "trusted" and _norm_browser(browser) == "Google Chrome":
                         # Canvas apps listen for real key events; the companion sends them in the background.
+                        page_is_not_being_left()
                         mutation_target, blocked = revalidate_mutation("key")
                         if blocked is not None:
                             results.append(blocked)
@@ -6571,6 +6730,7 @@ def _browser_act_locked(
                             results.extend(focus_result.get("actions") or [{"ok": False, "error": "could_not_focus"}])
                             break
                         current_observation_id = None
+                    page_is_not_being_left()
                     note_possible_navigation()
                     mutation_dispatched = True
                     key_result = browser_press_key(
@@ -6599,6 +6759,9 @@ def _browser_act_locked(
             flush_pending()
         if leaving_from is not None:
             moved_page = False  # the state below is still the old page's
+    except _PageStillLeaving as exc:
+        results.append(exc.result)
+        moved_page = False
     except HTTPException as exc:
         tab_lost = _tab_loss_detail(exc)
         if tab_lost is None:
@@ -6619,6 +6782,35 @@ def _browser_act_locked(
             "tab_handle": tab_handle,
         })
 
+    def state_after_batch() -> Dict[str, Any]:
+        """The state and changes at the end; a last click whose script opens another page gets that page's."""
+        nonlocal moved_page
+
+        def changes() -> Dict[str, Any]:
+            return _run_json_js(settings, browser, _changes_js(observation_id, moved_page and not read_since_move),
+                                window_index, tab_index, tab_handle)
+
+        if last_change is None or leaving_from is not None or guard.failed is not None or return_state == "none":
+            return changes()
+        was_moved = moved_page
+        guard.arrive = lambda left_page, target: new_page_arrives(left_page, target, _FOLLOW_PAGE_WAIT_S)
+        guard.arm(True)
+        try:
+            summary = changes()
+        except _PageStillLeaving:
+            guard.failed, moved_page = None, False
+            summary = changes()  # still the old page: its step says so
+        else:
+            if moved_page != was_moved:
+                summary = changes()
+        finally:
+            guard.on = False
+        last_change["step"]["outcome"] = _action_outcome(last_change["step"])
+        return summary
+
+    guard.on, guard.failed = False, None
+    if results and results[-1].get("type") in _MUTATING_RESULT_TYPES and results[-1].get("ok"):
+        last_change = {"step": results[-1], "since_ms": action_started_ms}
     results = _fold_expectations(results)
     for item in results:
         if isinstance(item, dict):
@@ -6672,10 +6864,7 @@ def _browser_act_locked(
         elif return_state in {"compact", "none"}:
             # One read gives the light state and what the batch changed, so the
             # caller rarely needs another observe to verify or continue.
-            summary = _run_json_js(
-                settings, browser, _changes_js(observation_id, moved_page and not read_since_move),
-                window_index, tab_index, tab_handle,
-            )
+            summary = state_after_batch()
             response["internal_js_calls"] += 1
             animating_ms = int(summary.get("animating_ms") or 0)
             if animating_ms:
