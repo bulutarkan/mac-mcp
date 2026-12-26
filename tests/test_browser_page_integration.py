@@ -1209,13 +1209,19 @@ class BrowserPageIntegrationTests(unittest.TestCase):
         page.cmd("DOM.setFileInputFiles", files=[str(path)], objectId=found["result"]["objectId"])
 
     def upload(self, browser: str, selector: str, picked: Path = None, dialog_error: str = "",
-               pick: bool = True) -> dict:
+               pick: bool = True, held: Path = None, meanwhile: str = "", helper_error: str = "") -> dict:
+        """held: the file the input already has. meanwhile: what the page does while the file is being chosen.
+        helper_error: the Chrome companion ends with it, whatever happened to the file."""
         if not hasattr(self, "file"):
             self.upload_file()
         page = self.page = self.open("upload_inputs.html")
         tools = Tools(page, self.url)
+        if held:
+            self.pick(page, selector, held)
+            page.js("document.getElementById('log').textContent=''")
 
         def dialog(**_kwargs):
+            page.js(meanwhile or "0")
             if pick:
                 self.pick(page, selector, picked or self.file)
             if dialog_error:
@@ -1224,7 +1230,11 @@ class BrowserPageIntegrationTests(unittest.TestCase):
 
         def bridge(_tab, css_selector, path, timeout_s):
             # What the companion does: set the file, then look at the input once.
-            self.pick(page, css_selector, picked or Path(path))
+            page.js(meanwhile or "0")
+            if pick:
+                self.pick(page, css_selector, picked or Path(path))
+            if helper_error:
+                raise HTTPException(504, {"ok": False, "error": helper_error, "message": "no answer"})
             shown = page.js("(()=>{const el=document.querySelector(" + json.dumps(css_selector) + ");"
                             "const f=el&&el.files&&el.files[0];"
                             "return f?JSON.stringify({count:el.files.length,name:f.name,size:f.size}):''})()")
@@ -1291,6 +1301,93 @@ class BrowserPageIntegrationTests(unittest.TestCase):
         self.assertTrue(self.upload("Safari", "#empties", dialog_error="FILE_DIALOG_DID_NOT_CLOSE")["ok"])
         detail = self.refused("Safari", "#empties", dialog_error="FILE_DIALOG_DID_NOT_CLOSE", pick=False)
         self.assertEqual("FILE_DIALOG_DID_NOT_CLOSE", detail["reason_code"])
+
+    def twin(self) -> Path:
+        """Another file with the same name and the same size."""
+        if not hasattr(self, "file"):
+            self.upload_file()
+        folder = self.file.parent / "twin"
+        folder.mkdir(exist_ok=True)
+        twin = folder / self.file.name
+        twin.write_bytes(b"OTHER" * 40)
+        os.utime(twin, (1_600_000_000, 1_600_000_000))
+        return twin
+
+    def log(self) -> str:
+        return self.page.js("document.getElementById('log').textContent")
+
+    def test_a_cancelled_panel_is_no_success_because_the_file_was_there_before(self) -> None:
+        self.upload_file()
+        for held, selection in ((self.file, "already_selected"), (self.twin(), "selection_unconfirmed")):
+            with self.subTest(selection=selection):
+                detail = self.refused("Safari", "#keeps", held=held, pick=False, dialog_error="FILE_DIALOG_NOT_FOUND")
+                self.assertEqual("FILE_DIALOG_NOT_FOUND", detail["reason_code"])
+                self.assertEqual((selection, "not_checked"), (detail["selection"], detail["server_upload"]))
+
+    def test_a_panel_that_picked_nothing_is_no_success_because_the_file_was_there_before(self) -> None:
+        self.upload_file()
+        for held, selection in ((self.file, "already_selected"), (self.twin(), "selection_unconfirmed")):
+            with self.subTest(selection=selection), patch.object(tools_browser, "_UPLOAD_CONFIRM_WAIT_S", 0.5):
+                detail = self.refused("Safari", "#keeps", held=held, pick=False)
+                self.assertEqual("artifact_upload_" + selection, detail["error"])
+                self.assertEqual((selection, "not_checked", False),
+                                 (detail["selection"], detail["server_upload"], detail["retryable"]))
+                self.assertEqual((self.file.name, 200), (detail["page_file"]["name"], detail["page_file"]["size"]))
+
+    def test_a_helper_that_never_answered_is_no_success_because_the_file_was_there_before(self) -> None:
+        self.upload_file()
+        timeout = "chrome_background_transport_timeout"
+        with patch.object(tools_browser, "_UPLOAD_CONFIRM_WAIT_S", 0.5):
+            for held, selection in ((self.file, "already_selected"), (self.twin(), "selection_unconfirmed")):
+                with self.subTest(selection=selection):
+                    detail = self.refused("Google Chrome", "#keeps", held=held, pick=False, helper_error=timeout)
+                    self.assertEqual((timeout, selection), (detail["error"], detail["selection"]))
+            detail = self.refused("Google Chrome", "#keeps", pick=False, helper_error=timeout)
+            self.assertEqual(timeout, detail["error"])
+            self.assertNotIn("selection", detail)
+        self.assertTrue(self.upload("Google Chrome", "#keeps", helper_error=timeout)["ok"])
+
+    def test_the_same_file_picked_again_is_a_success_that_says_the_page_was_not_told(self) -> None:
+        self.upload_file()
+        for browser, more in (("Safari", {}), ("Safari", {"dialog_error": "FILE_DIALOG_DID_NOT_CLOSE"}),
+                              ("Google Chrome", {"helper_error": "chrome_background_transport_timeout"})):
+            with self.subTest(browser=browser, **more):
+                out = self.upload(browser, "#keeps", held=self.file, **more)
+                self.assertEqual((True, "selected", "not_checked"),
+                                 (out["ok"], out["selection"], out["server_upload"]))
+                # A browser sends no change event for a file the input already has.
+                self.assertEqual("", self.log())
+                self.assertIn("change event", out["warnings"][0])
+
+    def test_a_new_file_in_place_of_its_twin_is_a_success(self) -> None:
+        for browser in ("Safari", "Google Chrome"):
+            with self.subTest(browser=browser):
+                out = self.upload(browser, "#keeps", held=self.twin())
+                self.assertEqual((True, "selected"), (out["ok"], out["selection"]))
+                self.assertNotIn("warnings", out)
+                text = self.page.cmd("Runtime.evaluate", awaitPromise=True,
+                                     expression="document.querySelector('#keeps').files[0].text()")
+                self.assertEqual("cover" * 40, text["result"]["value"])
+
+    def test_a_page_that_draws_its_input_again(self) -> None:
+        # A new input element that carries the old file over is not a new selection...
+        self.upload_file()
+        with patch.object(tools_browser, "_UPLOAD_CONFIRM_WAIT_S", 0.5):
+            detail = self.refused("Safari", "#keeps", held=self.file, pick=False, meanwhile="redraw('keeps')")
+        self.assertEqual("already_selected", detail["selection"])
+        # ...and one that takes the new file over is.
+        for held in (None, self.twin()):
+            for browser in ("Safari", "Google Chrome"):
+                with self.subTest(browser=browser, held=bool(held)):
+                    out = self.upload(browser, "#redrawn", held=held)
+                    self.assertEqual((True, "selected"), (out["ok"], out["selection"]))
+
+    def test_the_answer_never_claims_the_site_has_the_file(self) -> None:
+        for browser in ("Safari", "Google Chrome"):
+            for selector in ("#keeps", "#empties"):
+                with self.subTest(browser=browser, selector=selector):
+                    out = self.upload(browser, selector)
+                    self.assertEqual(("selected", "not_checked"), (out["selection"], out["server_upload"]))
 
     def test_the_page_can_not_see_the_receipt_in_its_globals(self) -> None:
         self.upload("Safari", "#keeps")

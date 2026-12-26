@@ -2154,28 +2154,34 @@ _UPLOAD_CONFIRM_WAIT_S = 3.0
 
 def _upload_receipt_arm_js(css_selector: str, token: str, *, click: bool = False) -> str:
     """Note the file the input receives. Many sites take the file and empty or replace the input in the same
-    moment, so looking at the input afterwards says nothing was picked although the upload is running."""
+    moment, so looking at the input afterwards says nothing was picked although the upload is running.
+    The file it already has is kept as well: seeing that one again afterwards proves no new selection."""
     return (
         "(()=>{const el=document.querySelector(" + json.dumps(css_selector) + ");"
         "if(!el)return JSON.stringify({ok:false,error:'not_found'});"
         "if(!(el instanceof HTMLInputElement)||el.type!=='file')return JSON.stringify({ok:false,error:'not_file_input'});"
-        "const key=" + json.dumps("__macMcpUpload_" + token) + ",state={el,file:null},places=[window,el],types=['input','change'];"
+        "const key=" + json.dumps("__macMcpUpload_" + token) + ",had=el.files&&el.files[0]||null,state={el,had,file:null},places=[window,el],types=['input','change'];"
         "const note=(event)=>{const f=event.target===el&&el.files&&el.files[0];"
-        "if(f&&!state.file)state.file={count:el.files.length,name:f.name,size:f.size,lastModified:f.lastModified};};"
+        "if(f&&f!==had&&!state.file)state.file={count:el.files.length,name:f.name,size:f.size,lastModified:f.lastModified};};"
         "const each=(call)=>places.forEach((place)=>types.forEach((type)=>place[call](type,note,true)));"
         "each('addEventListener');"
         "Object.defineProperty(window,key,{value:state,configurable:true,enumerable:false});"
         "setTimeout(()=>{each('removeEventListener');delete window[key];},120000);"
         + ("el.click();" if click else "")
-        + "return JSON.stringify({ok:true});})()"
+        + "return JSON.stringify({ok:true,had:had?{name:had.name,size:had.size,lastModified:had.lastModified}:null});})()"
     )
 
 
 def _upload_receipt_read_js(css_selector: str, token: str) -> str:
+    # fresh: the browser makes a new File object with every selection, also when the same file is picked again
+    # (which sends no change event). An input the page drew anew may hold a copy of the old one, so there the
+    # file itself has to differ.
     return (
-        "(()=>{const show=(el)=>{const f=el&&el.files&&el.files[0];"
-        "return f?{count:el.files.length,name:f.name,size:f.size,lastModified:f.lastModified}:null;};"
-        "const state=window[" + json.dumps("__macMcpUpload_" + token) + "];"
+        "(()=>{const state=window[" + json.dumps("__macMcpUpload_" + token) + "],had=state&&state.had;"
+        "const fresh=(el,f)=>!state?null:!had||f!==had&&(el===state.el||"
+        "['name','size','lastModified'].some((key)=>f[key]!==had[key]));"
+        "const show=(el)=>{const f=el&&el.files&&el.files[0];"
+        "return f?{count:el.files.length,name:f.name,size:f.size,lastModified:f.lastModified,fresh:fresh(el,f)}:null;};"
         "return JSON.stringify({ok:true,armed:!!state,noted:!!(state&&state.file),current:show(document.querySelector(" + json.dumps(css_selector) + ")),"
         "received:state?(state.file||show(state.el)):null});})()"
     )
@@ -2194,10 +2200,25 @@ def _is_artifact_file(shown: Any, artifact: Dict[str, Any]) -> bool:
         return False
 
 
+# The page has the file. Whether its site took it is not looked at: that is the page's own next step.
+_UPLOAD_SELECTED = {"selection": "selected", "server_upload": "not_checked"}
+
+
+def _held_file_selection(held: Dict[str, Any], artifact: Dict[str, Any]) -> str:
+    """What a file is that the input had before the selection, and that has the artifact's name and size."""
+    try:
+        same = abs(int(held["lastModified"]) - int(artifact["mtime_ns"]) // 1_000_000) <= 1
+    except (KeyError, TypeError, ValueError):
+        same = False
+    return "already_selected" if same else "selection_unconfirmed"
+
+
 def _confirm_upload(b: str, css_selector: str, target: Any, artifact: Dict[str, Any], token: str, *,
-                    wait_s: float = _UPLOAD_CONFIRM_WAIT_S, other: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], str]:
-    """The file the page got and how that is known; raises when it is another file, or when nothing proves it."""
-    deadline = time.monotonic() + wait_s
+                    wait_s: Optional[float] = None, had: Optional[Dict[str, Any]] = None,
+                    other: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], str]:
+    """The file the page got and how that is known; raises when it is another file, or when nothing proves it.
+    had is the file the input held before the selection: the same one there afterwards is no proof."""
+    deadline = time.monotonic() + (_UPLOAD_CONFIRM_WAIT_S if wait_s is None else wait_s)
     while True:
         try:
             page = json.loads(_execute_js_for_target(b, _upload_receipt_read_js(css_selector, token), target, timeout_s=5) or "{}")
@@ -2205,12 +2226,29 @@ def _confirm_upload(b: str, css_selector: str, target: Any, artifact: Dict[str, 
             page = {}  # e.g. the page is loading: no evidence either way
         for shown, how in ((page.get("current"), "file_input"), (page.get("received"), "page_received_file")):
             if _is_artifact_file(shown, artifact):
-                return {"ok": True, **shown}, how
+                fresh = shown.pop("fresh", True)
+                if fresh is None:  # the page is another one than before: only the file itself can tell
+                    fresh = any((had or {}).get(key) != shown.get(key) for key in ("name", "size", "lastModified"))
+                if fresh:
+                    return {"ok": True, **shown, **({} if page.get("noted") or page.get("armed") is False
+                                                    else {"change_event": False})}, how
         # Before the page is told about a new file, the input may still hold an older one: keep waiting.
         other = page.get("received") or page.get("current") or other
         if time.monotonic() >= deadline or page.get("noted") or page.get("armed") is False:
             break
         time.sleep(0.15)
+    if _is_artifact_file(other, artifact):
+        selection = _held_file_selection(other, artifact)
+        raise HTTPException(status.HTTP_409_CONFLICT, {
+            "ok": False, "error": "artifact_upload_" + selection, "retryable": False,
+            "selection": selection, "server_upload": "not_checked",
+            "message": ("The input already had this file, and nothing shows that it was picked again. "
+                        if selection == "already_selected" else
+                        "The input already had a file with this name and size, and nothing shows that the new one was "
+                        "picked: its content may be another. ")
+                       + "Look at the page before trying again: it may show the file from before.",
+            "page_file": {key: other.get(key) for key in ("name", "size", "lastModified")},
+        })
     if other:
         raise HTTPException(status.HTTP_409_CONFLICT, {
             "ok": False, "error": "artifact_upload_identity_mismatch", "retryable": False,
@@ -2223,6 +2261,20 @@ def _confirm_upload(b: str, css_selector: str, target: Any, artifact: Dict[str, 
         "message": "The file was picked, but the page does not show that it arrived (it may have reloaded). "
                    "Look at the page before trying again: the upload may already be there.",
     })
+
+
+def _held_file_note(exc: HTTPException) -> Dict[str, Any]:
+    """For a failure of another kind: the input shows the artifact's name and size, but from before."""
+    detail = exc.detail if isinstance(exc.detail, dict) else {}
+    return {key: detail[key] for key in ("selection", "server_upload") if key in detail}
+
+
+def _upload_selected(metadata: Dict[str, Any]) -> Dict[str, Any]:
+    if metadata.pop("change_event", True):
+        return dict(_UPLOAD_SELECTED)
+    return {**_UPLOAD_SELECTED, "warnings": [
+        "The input already had this same file, so the browser sent the page no change event for it. A page that "
+        "uploads when the file changes may not have started again."]}
 
 
 def _prepare_safari_upload_tab(target: browser_tabs.TabTarget) -> Dict[str, Any]:
@@ -2360,9 +2412,11 @@ def browser_upload_artifact(
                 }) from exc
         if b == "Google Chrome":
             token = uuid.uuid4().hex
+            had: Optional[Dict[str, Any]] = None
             try:
-                armed = bool(json.loads(_execute_js_for_target(
-                    b, _upload_receipt_arm_js(css_selector, token), target, timeout_s=5) or "{}").get("ok"))
+                receipt = json.loads(_execute_js_for_target(
+                    b, _upload_receipt_arm_js(css_selector, token), target, timeout_s=5) or "{}")
+                armed, had = bool(receipt.get("ok")), receipt.get("had")
             except (HTTPException, json.JSONDecodeError, AttributeError):
                 armed = False  # the request below names what is wrong with the page or the selector
             if handoff_id:
@@ -2380,21 +2434,24 @@ def browser_upload_artifact(
                 if not armed or failed.get("error") not in {"chrome_set_file_input_failed", "chrome_background_transport_timeout"}:
                     raise
                 try:
-                    metadata, confirmed_by = _confirm_upload(b, css_selector, target, artifact, token)
+                    metadata, confirmed_by = _confirm_upload(b, css_selector, target, artifact, token, had=had)
                 except HTTPException as unconfirmed:
                     file_was_set = failed.get("message") == "file_input_not_set"
                     if file_was_set or unconfirmed.detail.get("error") == "artifact_upload_identity_mismatch":
                         raise unconfirmed from exc
+                    failed.update(_held_file_note(unconfirmed))
                     raise exc
             except (ValueError, TypeError, json.JSONDecodeError) as exc:
                 raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"Chrome file input verification failed: {exc}") from exc
             if not _is_artifact_file(metadata, artifact):
                 metadata, confirmed_by = _confirm_upload(
-                    b, css_selector, target, artifact, token, wait_s=0, other=metadata if metadata.get("count") else None)
+                    b, css_selector, target, artifact, token, wait_s=0, had=had,
+                    other=metadata if metadata.get("count") else None)
             artifact = resolve_artifact(artifact_id, expected_path=path, verify_hash=True)
             return {
                 "ok": True, "browser": b, "tab_handle": target.tab_handle,
-                "artifact": artifact, "file_input": metadata, "upload_confirmed_by": confirmed_by,
+                "artifact": artifact, **_upload_selected(metadata), "file_input": metadata,
+                "upload_confirmed_by": confirmed_by,
                 "transport": "chrome_debugger_dom_set_file_input", "focus_preserved": True,
                 **({"handoff_id": handoff_id, "handoff_consumed": True} if handoff_id else {}),
             }
@@ -2491,6 +2548,7 @@ def _safari_upload(b: str, target: Any, artifact: Dict[str, Any], artifact_id: s
                 "ok": False, "error": "file_dialog_not_opened", "retryable": False,
             })
         confirmed: Optional[Tuple[Dict[str, Any], str]] = None
+        had = opened.get("had")
         try:
             if handoff_id:
                 mark_handoff_consumed(handoff_id, consumer="browser_upload_artifact:safari")
@@ -2504,22 +2562,24 @@ def _safari_upload(b: str, target: Any, artifact: Dict[str, Any], artifact_id: s
             }) from exc
         except ArtifactError as exc:
             dialog = {"ok": False, "reason_code": exc.code}
+            held: Dict[str, Any] = {}
             try:
                 # A panel misread as stuck does not undo a file the page already has.
                 if exc.code.startswith("FILE_DIALOG_"):
-                    confirmed = _confirm_upload(b, css_selector, target, artifact, token, wait_s=0)
-            except HTTPException:
-                pass
+                    confirmed = _confirm_upload(b, css_selector, target, artifact, token, wait_s=0, had=had)
+            except HTTPException as unconfirmed:
+                held = _held_file_note(unconfirmed)
             if confirmed is None:
                 raise HTTPException(status.HTTP_409_CONFLICT, {
                     "ok": False, "error": exc.code.lower(), "reason_code": exc.code,
-                    "message": str(exc), **exc.extra,
+                    "message": str(exc), **held, **exc.extra,
                 }) from exc
-        metadata, confirmed_by = confirmed or _confirm_upload(b, css_selector, target, artifact, token)
+        metadata, confirmed_by = confirmed or _confirm_upload(b, css_selector, target, artifact, token, had=had)
         artifact = resolve_artifact(artifact_id, expected_path=path, verify_hash=True)
         result: Dict[str, Any] = {
             "ok": True, "browser": b, "tab_handle": target.tab_handle,
-            "artifact": artifact, "file_input": metadata, "upload_confirmed_by": confirmed_by, "dialog": dialog,
+            "artifact": artifact, **_upload_selected(metadata), "file_input": metadata,
+            "upload_confirmed_by": confirmed_by, "dialog": dialog,
             "transport": "safari_native_open_panel",
             **({"handoff_id": handoff_id, "handoff_consumed": True} if handoff_id else {}),
         }
@@ -2543,7 +2603,7 @@ def _safari_upload(b: str, target: Any, artifact: Dict[str, Any], artifact_id: s
             else:
                 focus_restore_ok = True
     # The page has the file: a window that did not go back is a warning, never a reason to upload it again.
-    warnings: List[str] = []
+    warnings: List[str] = list(result.get("warnings") or [])
     if safari_tab_restore is not None:
         result["tab_restore_attempted"] = bool(safari_tab_restore.get("attempted"))
         result["tab_restore_ok"] = bool(safari_tab_restore.get("ok"))

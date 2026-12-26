@@ -5,6 +5,7 @@
 <label>Kept <input type="file" id="keeps"></label>
 <label>Emptied <input type="file" id="empties"></label>
 <div id="holder"><label>Replaced <input type="file" id="replaced"></label></div>
+<label>Redrawn <input type="file" id="redrawn"></label>
 <label>Late <input type="file" id="reloads"></label>
 <script>
 // What real sites do once they have the file: keep it, empty the input so the same file can be picked again
@@ -18,6 +19,16 @@ document.getElementById('replaced').addEventListener('change', (event) => {
   log('uploaded ' + event.target.files[0].name);
   document.getElementById('holder').innerHTML = '<img alt="preview">';
 });
+// A form library that renders a new input element and puts the file it holds into it.
+const redraw = (id) => {
+  const old = document.getElementById(id), next = old.cloneNode(), files = new DataTransfer();
+  [...old.files].forEach((file) => files.items.add(file));
+  next.files = files.files;
+  next.addEventListener('change', () => redraw(id));
+  old.replaceWith(next);
+};
+document.getElementById('redrawn').addEventListener('change', () => redraw('redrawn'));
+document.getElementById('keeps').addEventListener('change', () => log('changed'));
 document.getElementById('reloads').addEventListener('change', () => { location.href = location.pathname + '?sent=1'; });
 </script>
 </body></html>
