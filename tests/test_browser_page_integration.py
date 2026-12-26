@@ -1198,7 +1198,8 @@ class BrowserPageIntegrationTests(unittest.TestCase):
     # itself does it, events included) and the window and focus handling.
 
     def upload_file(self) -> None:
-        folder = Path(tempfile.mkdtemp(prefix="mac-mcp-upload-"))
+        # resolve: macOS has two paths to its temporary folder, and to Chrome another path is another file.
+        folder = Path(tempfile.mkdtemp(prefix="mac-mcp-upload-")).resolve()
         self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
         self.file = folder / "kapak görseli.png"
         self.file.write_bytes(b"cover" * 40)
