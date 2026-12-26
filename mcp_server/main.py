@@ -321,11 +321,11 @@ def _fit_extraction_page(payload: Dict[str, Any], budget: int) -> Dict[str, Any]
     if "state" in out:
         out.pop("state")
         out["state_truncated"] = True
-    for key in ("url", "title"):
+    for key in ("url", "final_url", "title"):
         if isinstance(out.get(key), str):
             out[key] = out[key][:500]
-    if "errors" in out:
-        out["errors"] = _clip_browser_value(out["errors"], max_string=200, max_items=2)
+    if "data_sources" in out:
+        out["data_sources"] = _clip_browser_value(out["data_sources"], max_string=500, max_items=20)
     out.update(data={}, fields={}, complete=False, truncated=True, output_truncated=True)
     source_fields = payload["fields"]
     for name, meta in source_fields.items():
@@ -392,20 +392,64 @@ _BROWSER_DO_READ_CHARS = 40_000
 _BROWSER_DO_SCAN_BYTES = _BROWSER_DO_OUTPUT_BUDGET_BYTES // 2
 
 
+def _fit_browser_do_errors(errors: List[Dict[str, Any]], budget: int) -> List[Dict[str, Any]]:
+    """What failed, in fewer words when there is no room for all: never nothing, and the last failure is the last to go."""
+    rows = list(errors)
+    for max_string, max_items in ((500, 8), (240, 4), (120, 2)):
+        if _browser_json_bytes(rows) <= budget:
+            return rows
+        rows = [_clip_browser_value(row, max_string=max_string, max_items=max_items) for row in errors]
+    if _browser_json_bytes(rows) > budget:
+        rows = [{key: value for key, value in row.items() if key != "near_matches"} for row in rows]
+    while len(rows) > 1 and _browser_json_bytes(rows) > budget:
+        rows.pop(0)
+    return rows
+
+
+def _fit_earlier_data(rows: List[Dict[str, Any]], budget: int) -> Dict[str, Any]:
+    """Values a later page replaced, within the room the current answer left; the newest page is the last to go."""
+    if _browser_json_bytes(rows) <= budget:
+        return {"earlier_data": rows}
+    kept = rows
+    for max_string, max_items in ((2_000, 20), (1_000, 10), (500, 6), (250, 4), (120, 2)):
+        kept = [{key: _clip_browser_value(value, max_string=max_string if key == "data" else 500, max_items=max_items)
+                 for key, value in row.items()} for row in rows]
+        if _browser_json_bytes(kept) <= budget:
+            break
+    while len(kept) > 1 and _browser_json_bytes(kept) > budget:
+        kept.pop(0)
+    out: Dict[str, Any] = {"earlier_data": kept, "earlier_data_truncated": True}
+    if len(kept) < len(rows):
+        out["earlier_data_omitted"] = len(rows) - len(kept)
+    return out
+
+
 def _fit_browser_do_output(payload: Dict[str, Any], budget_bytes: int = _BROWSER_DO_OUTPUT_BUDGET_BYTES) -> Dict[str, Any]:
     """Keep normal browser_do responses bounded; debug mode bypasses this helper.
 
-    Scan records are never cut here: the page's cursor has already moved past them, so a
-    cut record would be lost. The scan itself was capped to fit (_BROWSER_DO_SCAN_BYTES).
-    A read is the page text asked for; it is bounded by its own max_chars and next_offset."""
-    scans = {key: payload[key] for key in ("scan", "scans", "read", "reads", "earlier_data") if key in payload}
-    if scans:
-        rest = {key: value for key, value in payload.items() if key not in scans}
-        room = max(1_024, int(budget_bytes) - _browser_json_bytes(scans))
-        return {**_fit_browser_do_output(rest, room), **scans}
+    A read is the page text asked for: it is bounded by its own max_chars and next_offset and takes
+    nothing from the budget, which is for everything else. Scan records are never cut either: the
+    page's cursor has already moved past them, so a cut record would be lost. The scan itself was
+    capped to half the budget (_BROWSER_DO_SCAN_BYTES), and the other half stays for the rest.
+    Errors get their room before data, and current data before the earlier values it replaced."""
     budget = max(1_024, min(int(budget_bytes), 64_000))
+    reads = {key: payload[key] for key in ("read", "reads") if key in payload}
+    scans = {key: payload[key] for key in ("scan", "scans") if key in payload}
+    earlier = payload.get("earlier_data")
+    if reads or scans or earlier:
+        rest = {key: value for key, value in payload.items() if key != "earlier_data" and key not in reads and key not in scans}
+        room = max(budget // 2, budget - _browser_json_bytes(scans)) if scans else budget
+        out = _fit_browser_do_output(rest, room)
+        if earlier:
+            out = {**out, **_fit_earlier_data(earlier, max(budget // 2, room - _browser_json_bytes(out)))}
+        return {**out, **scans, **reads}
     if _browser_json_bytes(payload) <= budget:
         return payload
+    if payload.get("errors"):
+        errors = _fit_browser_do_errors(payload["errors"], budget // 2)
+        rest = {key: value for key, value in payload.items() if key != "errors"}
+        out = _fit_browser_do_output(rest, budget - _browser_json_bytes({"errors": errors}))
+        return {**out, "errors": errors, "output_truncated": True}
     if payload.get("fields") and isinstance(payload.get("data"), dict):
         return _fit_extraction_page(payload, budget)
 
@@ -422,8 +466,6 @@ def _fit_browser_do_output(payload: Dict[str, Any], budget_bytes: int = _BROWSER
         out["state"] = _clip_browser_value(light_state, max_string=700, max_items=3)
         out["state_truncated"] = True
 
-    if isinstance(out.get("errors"), list):
-        out["errors"] = _clip_browser_value(out["errors"], max_string=500, max_items=3)
     if isinstance(out.get("data"), dict):
         out["data"] = _clip_browser_value(out["data"], max_string=1_000, max_items=4)
 
@@ -438,8 +480,6 @@ def _fit_browser_do_output(payload: Dict[str, Any], budget_bytes: int = _BROWSER
     if _browser_json_bytes(out) > budget:
         out.pop("state", None)
         out["state_truncated"] = True
-    if _browser_json_bytes(out) > budget:
-        out.pop("errors", None)
     if _browser_json_bytes(out) > budget and isinstance(out.get("data"), dict):
         out["data"] = {
             str(key): _clip_browser_value(value, max_string=120, max_items=1)
@@ -457,7 +497,8 @@ def _fit_browser_do_output(payload: Dict[str, Any], budget_bytes: int = _BROWSER
             }
         core: Dict[str, Any] = {
             key: out.get(key)
-            for key in ("ok", "url", "title", "tab_handle", "closed")
+            for key in ("ok", "url", "final_url", "title", "tab_handle", "closed", "mutation_dispatched",
+                        "navigation_pending", "unconfirmed_actions")
             if key in out
         }
         if core_data is not None:
@@ -2456,7 +2497,7 @@ def create_app():
         read_count = sum(1 for action in work_actions if action.get("type") == "read")
         if read_count > 1:
             # Every read comes back, so they share what one read may return.
-            share = max(4_000, _BROWSER_DO_READ_CHARS // read_count)
+            share = _BROWSER_DO_READ_CHARS // read_count
             work_actions = [{"max_chars": share, **action} if action.get("type") == "read" else action for action in work_actions]
         if close_after:
             # The tab is gone afterwards, so there is nothing to click on from here.
@@ -2530,7 +2571,7 @@ def create_app():
         scans: List[Dict[str, Any]] = []
         reads: List[Dict[str, Any]] = []
         earlier_data: List[Dict[str, Any]] = []
-        data_page: Dict[str, Any] = {}
+        sources: Dict[str, Dict[str, Any]] = {}
         pdf: Optional[Dict[str, Any]] = None
         network: Optional[Dict[str, Any]] = None
         for item in result.get("actions") or []:
@@ -2550,12 +2591,22 @@ def create_app():
                     "items", "count", "stopped", "complete", "has_more", "next_cursor", "total_seen",
                     "steps", "key_field", "coverage", "duration_ms") if key in item})
             if item.get("type") == "extract" and isinstance(item.get("data"), dict):
-                replaced = {name: data[name] for name in item["data"] if name in data}
-                if replaced:
-                    # The same field from an earlier page of this chain is kept beside the last one.
-                    earlier_data.append({**data_page, "data": replaced})
-                data_page = {key: item[key] for key in ("url", "title") if item.get(key)}
+                page = {key: item[key] for key in ("url", "title") if item.get(key)}
+                replaced: List[Dict[str, Any]] = []
+                for name in item["data"]:
+                    if name not in data:
+                        continue
+                    # The same field from an earlier page of this chain is kept beside the last one, with its own page.
+                    row = next((row for row in replaced if row["page"] == sources[name]), None)
+                    if row is None:
+                        row = {"page": sources[name], "data": {}}
+                        replaced.append(row)
+                    row["data"][name] = data[name]
+                earlier_data.extend({**row["page"], "data": row["data"]} for row in replaced)
                 data.update(item["data"])
+                for name in item["data"]:
+                    sources.pop(name, None)  # back in at the end: pages are listed as they were read
+                    sources[name] = page
                 for key in ("matched_counts", "fields"):
                     extraction_meta.setdefault(key, {}).update(item.get(key) or {})
                 extraction_meta["truncated"] = bool(extraction_meta.get("truncated") or item.get("truncated"))
@@ -2581,6 +2632,24 @@ def create_app():
             "mutation_dispatched": bool(result.get("mutation_dispatched") or opened),
         }
         compact.update(extraction_meta)
+        # url is the page last read. Say so when the tab is on another one now, or when data joins several pages.
+        state = result.get("state") if isinstance(result.get("state"), dict) else {}
+        now = state.get("url") or progress.get("url")
+        if final_url and now and now != final_url:
+            compact["final_url"] = now
+        last = (result.get("actions") or [{}])[-1]
+        if last.get("ok") is not False and last.get("navigation_pending"):
+            # Nothing came after the click that would have failed and said it.
+            compact["navigation_pending"] = True
+        if len({page.get("url") for page in sources.values()}) > 1:
+            pages: List[Dict[str, Any]] = []
+            for name, page in sources.items():
+                row = next((row for row in pages if row.get("url") == page.get("url")), None)
+                if row is None:
+                    row = {**page, "fields": []}
+                    pages.append(row)
+                row["fields"].append(name)
+            compact["data_sources"] = pages
         if len(reads) == 1:
             # Its url and title are the result's own.
             compact["read"] = {key: value for key, value in reads[0].items() if key not in {"url", "title"}}
@@ -2739,7 +2808,9 @@ def create_app():
             "One-shot browser workflow in one call: open a URL -> wait -> optional actions -> extract -> optional close_after. "
             "To go to another page of a site you already have open, click its link there, or pass url with that tab_handle: "
             "it loads in the same tab. url alone opens a new tab. Actions may click through pages: each click waits for the "
-            "page it opens, so a whole path is one call: [read, click, read, click, read] returns every page read (reads[]). "
+            "page it opens, so a whole path is one call: [read, click, read, click, read] returns every page read (reads[]); "
+            "reads without max_chars share 40,000 characters. url is the page last read, final_url the one the tab is on if "
+            "that is another; data joined from several pages has data_sources (page -> fields) and earlier_data (replaced values). "
             "Name a link by its words, {type:'click', query:'About'}; no look at the page first. To read a whole page use actions=[{type:'read'}]: all of its text in one call (content that "
             "loads on scroll included), under read with total_chars; continue a longer page with offset=next_offset. "
             "For research use extract=['price','cancellation','parking','rating'] for compact semantic reads. "

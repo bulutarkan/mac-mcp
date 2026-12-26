@@ -20,7 +20,7 @@ def _read(name: str, text: str = "") -> dict:
             "url": f"https://a.test/{name}", "title": name}
 
 
-class BrowserDoChainTests(unittest.TestCase):
+class _BrowserDoCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.mcp = _build_mcp()
@@ -30,13 +30,15 @@ class BrowserDoChainTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def _call(self, arguments: dict, results: list, ok: bool = True) -> tuple:
-        with patch.object(main, "browser_act", return_value={"ok": ok, "actions": results}) as act:
+    def _call(self, arguments: dict, results: list, ok: bool = True, **more) -> tuple:
+        with patch.object(main, "browser_act", return_value={"ok": ok, "actions": results, **more}) as act:
             result = asyncio.run(self.mcp.call_tool(
                 "browser_do", {"description": "Read pages", "browser": "Safari", "tab_handle": "t-1", **arguments}))
         content = result[0] if isinstance(result, tuple) else result
         return json.loads(content[0].text), act.call_args.kwargs["actions"]
 
+
+class BrowserDoChainTests(_BrowserDoCase):
     def test_every_read_of_a_chain_comes_back_with_its_page(self) -> None:
         long = "word " * 3_000
         out, sent = self._call(
@@ -102,6 +104,131 @@ class BrowserDoChainTests(unittest.TestCase):
                                    ({"tab_handle": "t-1", "new_tab": True}, True), ({"close_after": True}, True)):
             with self.subTest(arguments=arguments):
                 self.assertEqual(new_tab, self._opened(arguments)["new_tab"])
+
+
+def _extract(name: str, **data) -> dict:
+    return {"type": "extract", "ok": True, "data": data, "url": f"https://a.test/{name}", "title": name.upper()}
+
+
+_CLICK = {"type": "click", "ok": True}
+
+
+class BrowserDoSourceTests(_BrowserDoCase):
+    """Every value says which page it is from, also when one answer joins several pages."""
+
+    def _pages(self, *results: dict, **more) -> dict:
+        return self._call({"actions": [{"type": "extract", "fields": [{"name": "x", "selector": "x"}]}]},
+                          list(results), **more)[0]
+
+    def test_values_of_several_pages_name_their_page(self) -> None:
+        out = self._pages(_extract("a", price="1"), _CLICK, _extract("b", rating="4.5"), _CLICK, _extract("c", price="3"))
+        self.assertEqual({"price": "3", "rating": "4.5"}, out["data"])
+        self.assertEqual([{"url": "https://a.test/b", "title": "B", "fields": ["rating"]},
+                          {"url": "https://a.test/c", "title": "C", "fields": ["price"]}], out["data_sources"])
+        # A's price is A's, not that of the page read just before C.
+        self.assertEqual([{"url": "https://a.test/a", "title": "A", "data": {"price": "1"}}], out["earlier_data"])
+        self.assertEqual("https://a.test/c", out["url"])
+
+    def test_values_replaced_at_once_keep_their_own_pages(self) -> None:
+        out = self._pages(_extract("a", price="1", rating="4"), _CLICK, _extract("b", price="2"), _CLICK,
+                          _extract("c", price="3", rating="5"))
+        self.assertEqual([("https://a.test/a", {"price": "1"}), ("https://a.test/b", {"price": "2"}),
+                          ("https://a.test/a", {"rating": "4"})],
+                         [(row["url"], row["data"]) for row in out["earlier_data"]])
+        self.assertNotIn("data_sources", out)
+
+    def test_one_page_needs_no_sources(self) -> None:
+        out = self._pages(_extract("a", price="1"), _extract("a", rating="4"), progress={"url": "https://a.test/a"})
+        for key in ("data_sources", "earlier_data", "final_url"):
+            self.assertNotIn(key, out)
+
+    def test_the_page_the_tab_ended_on_is_named_when_it_is_another(self) -> None:
+        for more in ({"progress": {"url": "https://a.test/b", "title": "b"}},
+                     {"state": {"url": "https://a.test/b", "title": "b"}}):
+            with self.subTest(more=more):
+                out, _ = self._call({"actions": [{"type": "read"}, {"type": "click", "query": "B"}],
+                                     "return_state": "compact" if "state" in more else "none"},
+                                    [_read("a"), _CLICK], **more)
+                self.assertEqual("https://a.test/a", out["url"], "url stays the page the answer was read from")
+                self.assertEqual("https://a.test/b", out["final_url"])
+
+    def test_a_last_click_whose_page_never_came_says_so(self) -> None:
+        out, _ = self._call({"actions": [{"type": "click", "query": "B"}]},
+                            [{**_CLICK, "page_ready": False, "navigation_pending": True}],
+                            progress={"url": "https://a.test/a"})
+        self.assertTrue(out["navigation_pending"])
+
+
+class BrowserDoSizeTests(_BrowserDoCase):
+    """Page text has its own limit; status, errors and the current data keep theirs beside it."""
+
+    ERROR = {"type": "click", "ok": False, "error": "selector_ambiguous", "reason_code": "SELECTOR_AMBIGUOUS",
+             "selector": "a.card", "message": "Several elements match. " * 8,
+             "near_matches": [{"element_id": f"e_{n}", "role": "link", "text": f"Card {n} " + "x" * 80} for n in range(8)]}
+
+    def test_reads_without_a_length_share_one_default(self) -> None:
+        for count in (2, 10, 11, 20):
+            with self.subTest(reads=count):
+                out, sent = self._call({"actions": [{"type": "read"}] * count}, [_read(str(n)) for n in range(count)])
+                self.assertEqual({40_000 // count}, {action["max_chars"] for action in sent})
+                self.assertEqual(count, len(out["reads"]))
+
+    def test_a_length_the_caller_named_is_kept(self) -> None:
+        actions = [{"type": "read", "max_chars": 100_000}, *[{"type": "read"}] * 19]
+        _, sent = self._call({"actions": actions}, [_read("a")])
+        self.assertEqual([100_000] + [2_000] * 19, [action["max_chars"] for action in sent])
+
+    def test_an_error_beside_long_reads_is_kept_whole(self) -> None:
+        for size in (2_000, 7_000, 40_000):
+            for reads in (1, 2):
+                with self.subTest(size=size, reads=reads):
+                    out, _ = self._call({"actions": [{"type": "read"}]},
+                                        [_read(str(n), "w" * size) for n in range(reads)] + [self.ERROR], ok=False)
+                    self.assertEqual([{key: value for key, value in self.ERROR.items() if key != "ok"}], out["errors"])
+                    self.assertFalse(out["ok"])
+                    pages = [out["read"]] if reads == 1 else out["reads"]
+                    self.assertEqual([size] * reads, [len(page["text"]) for page in pages])
+
+    def test_data_beside_a_long_read_is_kept(self) -> None:
+        out, _ = self._call({"actions": [{"type": "read"}]},
+                            [_read("a", "w" * 40_000), _CLICK, _extract("b", about="v" * 6_000)])
+        self.assertEqual("v" * 6_000, out["data"]["about"])
+
+    def test_an_error_never_gives_way_to_data(self) -> None:
+        out, _ = self._call({"actions": [{"type": "read"}]},
+                            [_extract("a", **{f"f{n}": ["z" * 3_000] * 6 for n in range(20)}), self.ERROR], ok=False,
+                            unconfirmed_actions=[1])
+        self.assertLessEqual(main._browser_json_bytes(out), main._BROWSER_DO_OUTPUT_BUDGET_BYTES)
+        self.assertEqual("selector_ambiguous", out["errors"][0]["error"])
+        self.assertEqual("a.card", out["errors"][0]["selector"])
+        self.assertTrue(out["output_truncated"])
+        self.assertEqual("t-1", out["tab_handle"])
+        self.assertEqual([1], out["unconfirmed_actions"])
+        self.assertIn("mutation_dispatched", out)
+
+    def test_many_large_errors_stay_bounded_and_keep_the_last(self) -> None:
+        rows = [{**self.ERROR, "query": f"q{n}", "message": "m" * 3_000} for n in range(20)]
+        out, _ = self._call({"actions": [{"type": "read"}]}, [_extract("a", price="7.300 TL"), *rows], ok=False)
+        self.assertLessEqual(main._browser_json_bytes(out), main._BROWSER_DO_OUTPUT_BUDGET_BYTES)
+        self.assertEqual("q19", out["errors"][-1]["query"])
+        self.assertEqual({"price": "7.300 TL"}, out["data"])
+
+    def test_earlier_values_never_cost_the_current_ones(self) -> None:
+        for pages in (2, 20):
+            with self.subTest(pages=pages):
+                out, _ = self._call({"actions": [{"type": "read"}]},
+                                    [_extract(str(n), about=f"{n} " + "v" * 6_000) for n in range(pages)])
+                self.assertEqual(f"{pages - 1} " + "v" * 6_000, out["data"]["about"])
+                rows = out["earlier_data"]
+                self.assertEqual(f"https://a.test/{pages - 2}", rows[-1]["url"])
+                self.assertTrue(rows[-1]["data"]["about"].startswith(f"{pages - 2} v"))
+                self.assertTrue(out["earlier_data_truncated"])
+                self.assertLessEqual(main._browser_json_bytes(out), main._BROWSER_DO_OUTPUT_BUDGET_BYTES * 3 // 2 + 200)
+
+    def test_earlier_values_that_fit_are_whole(self) -> None:
+        out, _ = self._call({"actions": [{"type": "read"}]}, [_extract(str(n), about=f"{n} " + "v" * 700) for n in range(5)])
+        self.assertEqual([f"{n} " + "v" * 700 for n in range(4)], [row["data"]["about"] for row in out["earlier_data"]])
+        self.assertNotIn("earlier_data_truncated", out)
 
 
 class SelectorTargetTests(unittest.TestCase):
