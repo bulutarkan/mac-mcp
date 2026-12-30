@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from mcp.server.fastmcp.utilities.types import Image
 
-from . import privacy_policy, screen_lock
+from . import privacy_policy, screen_lock, screen_capture_kit
 from .process_supervision import run_osascript, terminate_process_group as _terminate_process_group
 from .native_action_verification import (
     ACTION_VERIFY_POLL_S as _NATIVE_ACTION_VERIFY_POLL_S,
@@ -901,6 +901,31 @@ def _capture_window(
     if window_id is None:
         metadata["reason_code"] = reason_code or "WINDOW_CAPTURE_TARGET_UNAVAILABLE"
         return None, metadata["reason_code"], metadata
+
+    if screen_capture_kit.enabled() and resolution.get("frame"):
+        data, reason, details = screen_capture_kit.capture(
+            pid, window_id, resolution["frame"], _SCREENSHOT_MAX_DIMENSION, _SCREENSHOT_MAX_BYTES,
+            max(0.1, timeout_s - (time.monotonic() - started)),
+        )
+        if data is not None:
+            metadata.update(details, capture_method="screen_capture_kit", capture_duration_ms=int((time.monotonic() - started) * 1000))
+            return data, None, metadata
+        metadata["capture_fallback_reason"] = reason
+        if reason == "SCK_TARGET_CHANGED":
+            # A reused or moved window is not grounds to capture the desktop or
+            # use a legacy capture on the stale CGWindowID.
+            metadata["reason_code"] = reason
+            return None, reason, metadata
+        # Re-resolve before a fallback: the target may have disappeared while
+        # the native API was running.
+        remaining = timeout_s - (time.monotonic() - started)
+        if remaining <= 0.1:
+            metadata["reason_code"] = "WINDOW_CAPTURE_TIMEOUT"
+            return None, metadata["reason_code"], metadata
+        current_id, current_error, _current = _resolve_native_window_id(pid, window, timeout_s=min(5.0, remaining))
+        if current_id != window_id:
+            metadata["reason_code"] = current_error or "WINDOW_CAPTURE_TARGET_CHANGED"
+            return None, metadata["reason_code"], metadata
 
     fd, path = tempfile.mkstemp(prefix="mac-mcp-window-", suffix=".jpg")
     os.close(fd)
