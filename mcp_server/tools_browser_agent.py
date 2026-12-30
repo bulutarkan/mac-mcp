@@ -4867,6 +4867,18 @@ def _unique_button_activation_rescue(action: Dict[str, Any], query: str, role: O
     return {**row, "role_match": "native_button_with_combobox_role", "requested_role": "button"}
 
 
+def _own_name_priority(matches: List[Dict[str, Any]], query: str, text: Optional[str]) -> List[Dict[str, Any]]:
+    """Context may identify an item, but cannot outrank a control's own strong name."""
+    label = str(text or query or "")
+    def level(row: Dict[str, Any]) -> int:
+        return max((_match_level(row.get(key), label) for key in ("text", "aria_label", "placeholder", "name", "title")), default=0)
+    actionable = [row for row in matches if row.get("actionable")]
+    strongest = max((level(row) for row in actionable), default=0)
+    if strongest < 4:
+        return matches
+    return [row for row in actionable if level(row) == strongest]
+
+
 def _exact_target_collision(action: Dict[str, Any], query: str, text: Optional[str],
                             matches: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     if action.get("type") not in {"click", "double_click", "type", "type_text", "paste", "select"}:
@@ -5804,6 +5816,7 @@ def _browser_act_locked(
             # locality ties go to the general look-alike tie-breaker.
             nearest = (best.get("within_up"), best.get("within_down"))
             matches = [item for item in matches if (item.get("within_up"), item.get("within_down")) == nearest] or [best]
+        matches = _own_name_priority(matches, query, match_text)
         collision = _exact_target_collision(action, query, match_text, matches)
         if collision:
             return dict(action), {"ok": False, "error": "target_ambiguous", "reason_code": "EXACT_TARGET_COLLISION",

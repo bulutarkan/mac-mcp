@@ -22,3 +22,8 @@ class SafeActivationTests(unittest.TestCase):
               self.candidate(element_id="b",role="textbox",tag="input",aria_label="Ara",placeholder="Arayın…")]
         self.assertEqual(len(agent._exact_target_collision({"type":"type"},"Ara",None,rows)),2)
         self.assertEqual(agent._exact_target_collision({"type":"type"},"Arayın…",None,rows),[])
+
+    def test_own_control_name_beats_context_category_match(self):
+        rows=[{"element_id":"wrong", "text":"Dil (Platform / cihaz)", "actionable":True},
+              {"element_id":"right", "text":"Platform (Platform / cihaz)", "actionable":True}]
+        self.assertEqual(agent._own_name_priority(rows,"Platform",None),[rows[1]])
