@@ -217,6 +217,8 @@ BROWSER_OBSERVE_DESCRIPTION = (
     "collects items) instead of scroll and observe rounds. When it sees form fields it adds fill_template, a ready "
     "{type:'fill'} action: put in the values and send it as one browser_act. visual: none, viewport, element, or full_page. "
     "Start semantic-only (visual='none'); pass previous_observation_id on repeated reads so unchanged DOM returns compact not_modified instead of resending the element list. "
+    "When the owner has opted into Safari DOM deltas, changed observations may return state_mode=delta: merge elements into the previous list, remove delta.removed_element_ids and use element_order; omit previous_observation_id for full state. "
+    "When the owner has opted into Safari viewport frame gating, a repeated visual may return visual.frame_unchanged=true and reuse_observation_id instead of another identical image; this means a new frame was captured and compared exactly. Omit previous_observation_id for a fresh image attachment. "
     "Escalate to visual='element' or 'viewport' only when semantic state is insufficient; reserve full_page for true full-page grounding. Visual capture is rendered "
     "inside the target tab DOM and returned as MCP image content without activating Safari/Chrome, switching tabs, scrolling the page, or leaving screenshot files on disk."
 )

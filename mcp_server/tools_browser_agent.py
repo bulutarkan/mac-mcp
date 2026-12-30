@@ -1371,7 +1371,7 @@ def _browser_observe_locked(
     started = time.perf_counter()
     conditional_js_calls = 0
     conditional_stale_reason: Optional[str] = None
-    delta_enabled = bool(tab_handle and visual == "none" and browser_delta.enabled())
+    delta_enabled = bool(_norm_browser(browser) == "Safari" and tab_handle and visual == "none" and browser_delta.enabled())
     fused_payload = None
     delta_compatible = False
     if (
@@ -1478,7 +1478,7 @@ def _browser_observe_locked(
 
         gate_key = None
         prior_visual = None
-        if tab_handle and visual == "viewport" and visual_frame_gate.enabled():
+        if _norm_browser(browser) == "Safari" and tab_handle and visual == "viewport" and visual_frame_gate.enabled():
             context = json.dumps({k: payload.get(k) for k in ("url", "viewport", "scroll")}, sort_keys=True)
             gate_key = visual_frame_gate.key_for(_perception_owner_key(), browser, tab_handle,
                                                  current_frame_scope() or "", visual, element_id or "", context)
