@@ -326,7 +326,16 @@ class ChatHostTest(unittest.TestCase):
             host = chat_sessions.get_host()
             chat_id = host.create(str(self.project), "copilot")["chat"]["id"]
             await host.prompt(chat_id, "slow")
-            await asyncio.sleep(0.6)
+            # This test exercises cancelling a running ACP prompt, not startup
+            # cancellation (covered separately). Wait for an actual agent tick.
+            deadline = asyncio.get_running_loop().time() + 10
+            while asyncio.get_running_loop().time() < deadline:
+                if any("tick" in item.get("text", "") for item in host.read(chat_id)["items"]):
+                    break
+                await asyncio.sleep(0.02)
+            else:
+                await host.shutdown()
+                self.fail("the fake agent did not start its prompt")
             queued = await host.prompt(chat_id, "again")  # written while it works: waits its turn
             self.assertTrue(queued["queued"])
             await host.cancel(chat_id)
@@ -350,6 +359,64 @@ class ChatHostTest(unittest.TestCase):
         permission = next(item for item in after["items"] if item["type"] == "permission")
         self.assertEqual(permission["status"], "cancelled")
         self.assertIn({"permission": {"outcome": "cancelled"}}, self.agent_log())
+
+    def test_cancel_during_startup_is_closed_once_and_keeps_queue(self):
+        # Wait until the turn is actually inside initialization, not a timed
+        # sleep that might hit either side of the startup/cancel race.
+        async def scenario():
+            host = chat_sessions.get_host()
+            chat_id = host.create(str(self.project), "copilot")["chat"]["id"]
+            entered = asyncio.Event()
+            blocked = asyncio.Event()
+
+            async def initializing(_chat):
+                entered.set()
+                await blocked.wait()
+
+            try:
+                with mock.patch.object(host, "_ensure_session", side_effect=initializing):
+                    await host.prompt(chat_id, "start")
+                    await asyncio.wait_for(entered.wait(), 5)
+                    self.assertTrue((await host.prompt(chat_id, "later"))["queued"])
+                    await host.cancel(chat_id)
+                    state = host.read(chat_id)
+                self.assertFalse(state["chat"]["running"])
+                self.assertEqual(["later"], [entry["text"] for entry in state["chat"]["queue"]])
+                self.assertEqual(1, sum(item["type"] == "notice" and item["text"] == "Stopped."
+                                        for item in state["items"]))
+                turns = [item for item in state["items"] if item["type"] == "turn"]
+                self.assertEqual(["cancelled"], [item["stop"] for item in turns])
+                self.assertEqual([], self.agent_log())  # no ACP prompt, including the queued message
+            finally:
+                await host.shutdown()
+        self.run_async(scenario())
+
+    def test_unrequested_startup_cancellation_still_propagates(self):
+        async def scenario():
+            host = chat_sessions.get_host()
+            chat_id = host.create(str(self.project), "copilot")["chat"]["id"]
+            entered = asyncio.Event()
+            blocked = asyncio.Event()
+
+            async def initializing(_chat):
+                entered.set()
+                await blocked.wait()
+
+            try:
+                with mock.patch.object(host, "_ensure_session", side_effect=initializing):
+                    await host.prompt(chat_id, "start")
+                    await asyncio.wait_for(entered.wait(), 5)
+                    turn = host._chat(chat_id).turn
+                    turn.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await turn
+                state = host.read(chat_id)
+                self.assertFalse(state["chat"]["running"])
+                self.assertEqual(["error"], [item["stop"] for item in state["items"] if item["type"] == "turn"])
+                self.assertEqual([], self.agent_log())
+            finally:
+                await host.shutdown()
+        self.run_async(scenario())
 
     def test_reopened_chat_loads_agent_session_without_duplicating_history(self):
         async def first():

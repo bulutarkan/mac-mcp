@@ -1147,7 +1147,11 @@ class ChatHost:
         except asyncio.CancelledError:
             if not chat.stop_requested:
                 raise
-            asyncio.current_task().uncancel()
+            # Task.uncancel was introduced in 3.11. In 3.10 catching the
+            # requested cancellation is enough; keep the same turn cleanup.
+            uncancel = getattr(asyncio.current_task(), "uncancel", None)
+            if uncancel is not None:
+                uncancel()
             stop = "cancelled"
             chat.add("notice", text="Stopped.", tone="neutral")
         except AcpClosed:
