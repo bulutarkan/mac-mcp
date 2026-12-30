@@ -26,7 +26,7 @@ from .computer_use_perf import record_computer_use_sample
 from . import decision_engine
 from .data_guard import redact_sensitive_text
 from .perception import estimate_payload_tokens, finalize_perception_telemetry, json_bytes, refresh_perception_size
-from . import browser_activity, browser_tabs, safari_frames
+from . import browser_activity, browser_tabs, safari_frames, browser_delta
 from .chrome_background_bridge import chrome_background_bridge
 from .tool_cancellation import cancellable_sleep, cancellation_checkpoint
 from .workspace_arbitration import delegated_agent_identity, owner_takeover_block
@@ -1130,6 +1130,18 @@ return __mcpB64({{
 }})()'''
 
 
+def _conditional_refresh_js(previous: str, scope: str, max_elements: int) -> str:
+    """Validate and refresh the same document in one authorized transport call."""
+    conditional = _conditional_observe_js(previous, scope, max_elements)
+    observe = _observe_js(scope, max_elements)
+    missing = json.dumps(_AGENT_API_MISSING)
+    return ("(function(){var c=" + conditional + ";if(typeof c!=='string'||c===" + missing + ")return c;"
+            "var decoded=JSON.parse(decodeURIComponent(escape(atob(c))));if(decoded.not_modified)return c;"
+            "var f=" + observe + ";if(typeof f!=='string'||f===" + missing + ")return f;"
+            "var full=JSON.parse(decodeURIComponent(escape(atob(f))));full._conditional=decoded;"
+            "return btoa(unescape(encodeURIComponent(JSON.stringify(full))));})()")
+
+
 def _observe_payload(
     settings: Settings, browser: str, scope: str, max_elements: int,
     window_index: int, tab_index: Optional[int], tab_handle: Optional[str] = None,
@@ -1203,7 +1215,7 @@ def _capture_region(rect: Dict[str, Any], max_dimension: int = 1280) -> Tuple[Op
 
 
 def _format_observation(payload: Dict[str, Any], image_data: Optional[bytes]) -> Any:
-    template = _fill_template(payload.get("elements"))
+    template = _fill_template(payload.get("elements")) if payload.get("state_mode") != "delta" else None
     if template:
         # Tool output is what the model reads most closely: hand it the one-call form fill.
         payload = {**payload, "fill_template": template}
@@ -1344,24 +1356,37 @@ def _browser_observe_locked(
     started = time.perf_counter()
     conditional_js_calls = 0
     conditional_stale_reason: Optional[str] = None
+    delta_enabled = bool(tab_handle and visual == "none" and browser_delta.enabled())
+    fused_payload = None
+    delta_compatible = False
     if (
         previous_observation_id
         and visual == "none"
         and _browser_observation_owned_by_current(previous_observation_id)
     ):
         conditional_js_calls = 1
-        conditional = _run_json_js(
-            settings,
-            browser,
-            _conditional_observe_js(
-                previous_observation_id,
-                scope,
-                max_elements,
-            ),
-            window_index=window_index,
-            tab_index=tab_index,
-            tab_handle=tab_handle,
-        )
+        conditional = None
+        if delta_enabled:
+            try:
+                combined = _run_json_js(settings, browser, _conditional_refresh_js(previous_observation_id, scope, max_elements),
+                                        window_index=window_index, tab_index=tab_index, tab_handle=tab_handle)
+                if isinstance(combined.get("_conditional"), dict):
+                    conditional = combined.pop("_conditional")
+                    fused_payload = combined
+                    fused_payload["requested_max_elements"] = max_elements
+                    fused_payload["_remote_js_calls"] = 0
+                    delta_compatible = bool(conditional.get("known") and conditional.get("compatible") and not conditional.get("stale_reason"))
+                else:
+                    conditional = combined
+            except HTTPException as exc:
+                if exc.status_code != status.HTTP_413_REQUEST_ENTITY_TOO_LARGE:
+                    raise
+                conditional_js_calls += 1
+        if conditional is None:
+            conditional = _run_json_js(
+                settings, browser, _conditional_observe_js(previous_observation_id, scope, max_elements),
+                window_index=window_index, tab_index=tab_index, tab_handle=tab_handle,
+            )
         conditional_stale_reason = conditional.get("stale_reason") if conditional.get("known") else None
         if bool(conditional.get("known")) and bool(conditional.get("not_modified")):
             out: Dict[str, Any] = {
@@ -1407,15 +1432,13 @@ def _browser_observe_locked(
             refresh_perception_size(out)
             return _format_observation(out, None)
 
-    payload = _observe_payload(
-        settings,
-        browser,
-        scope,
-        max_elements,
-        window_index=window_index,
-        tab_index=tab_index,
-        tab_handle=tab_handle,
+    payload = fused_payload if fused_payload is not None else _observe_payload(
+        settings, browser, scope, max_elements, window_index, tab_index, tab_handle=tab_handle,
     )
+    if fused_payload is not None:
+        canvas = payload.get("canvas")
+        if isinstance(canvas, dict) and canvas.get("canvas_heavy") and _norm_browser(browser) != "Google Chrome":
+            canvas["hint"] = "Controls are drawn in a canvas, which Safari cannot click into in the background. " + _SAFARI_POINTER_RECOVERY
     payload["duration_ms"] = int((time.perf_counter() - started) * 1000)
     _remember_browser_observation(payload.get("observation_id"))
     _remember_target_identities(browser, tab_handle, payload.get("elements"))
@@ -1472,7 +1495,7 @@ def _browser_observe_locked(
         payload["previous_observation_id"] = str(previous_observation_id)
         if conditional_stale_reason:
             payload["refreshed_because"] = conditional_stale_reason
-    remote_js_calls = int(payload.pop("_remote_js_calls", 1) or 1) + conditional_js_calls
+    remote_js_calls = int(payload.pop("_remote_js_calls", 1)) + conditional_js_calls
     visual_meta = payload.get("visual") if isinstance(payload.get("visual"), dict) else {}
     visual_bytes = int((visual_meta or {}).get("bytes") or (len(image_data) if image_data else 0))
     context_truncated = bool(payload.get("payload_limited"))
@@ -1483,11 +1506,15 @@ def _browser_observe_locked(
             "them itself (no separate search); or observe a smaller scope/max_elements; "
             "use visual='element' only for the specific element that needs visual grounding."
         )
+    if delta_enabled:
+        key = (_perception_owner_key(), _norm_browser(browser), tab_handle, current_frame_scope() or "", scope, max_elements)
+        payload = browser_delta.diff_payload(payload, key, str(previous_observation_id or "") if delta_compatible else "")
+    mode = str(payload.get("state_mode") or "full")
     finalize_perception_telemetry(
         payload,
         stage="targeted_visual" if visual != "none" else "semantic",
-        state_mode="full",
-        node_count=int(payload.get("element_count") or len(payload.get("elements") or [])),
+        state_mode=mode,
+        node_count=len(payload.get("elements") or []),
         duration_ms=int(payload.get("duration_ms") or 0),
         visual_bytes=visual_bytes,
         visual_width=(visual_meta or {}).get("output_width"),
@@ -1512,7 +1539,7 @@ def _browser_observe_locked(
         ax_traversals=0,
         visual_bytes=visual_bytes,
         node_count=int(metrics.get("node_count") or 0),
-        state_mode="full",
+        state_mode=mode,
     )
     refresh_perception_size(payload)
     return _format_observation(payload, image_data)
