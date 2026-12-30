@@ -24,9 +24,10 @@ def fake_page(heights, text="Title\nFirst paragraph.\nSecond paragraph.", view=8
         if "mcp-read-scroll" in js:
             options = json.loads(js.split("var opts=", 1)[1].split(";", 1)[0])
             height = heights[min(state["step"], len(heights) - 1)]
+            if options["phase"] == "start":
+                state["origin"] = state["top"]
             if options["phase"] == "restore":
-                state["restored"] = options["top"]
-                state["top"] = options["top"]
+                state["restored"] = state["top"] = state["origin"]
                 return {"ok": True, "top": state["top"], "height": height}
             if options["phase"] == "step":
                 state["step"] += 1

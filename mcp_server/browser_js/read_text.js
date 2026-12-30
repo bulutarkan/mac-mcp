@@ -2,8 +2,15 @@
 __BOOTSTRAP__
 /* mcp-read-text: the page's readable text as the browser lays it out, in one piece or in parts. */
 function __mcpB64(obj){return btoa(unescape(encodeURIComponent(JSON.stringify(obj))));}
-try{__mcpVisual('Reading',null,'',1200);}catch(e){}
 var opts=__READ_OPTIONS__;
+if(opts.scroll_id){
+  // Final text extraction and validation execute together, not in two bridge calls.
+  var finished=Symbol.for('mac-mcp.read.finished.v1'), mark=document[finished];
+  if(!mark || mark.id!==opts.scroll_id || mark.href!==location.href)
+    return __mcpB64({ok:false,type:'read',error:'read_scroll_stale',complete:false});
+  delete document[finished];
+}
+try{__mcpVisual('Reading',null,'',1200);}catch(e){}
 var root=document.body||document.documentElement, raw='';
 // innerText follows CSS: no script, style, template or hidden content, and block breaks as lines.
 try{raw=String(root.innerText||'');}catch(e){raw=String(root.textContent||'');}

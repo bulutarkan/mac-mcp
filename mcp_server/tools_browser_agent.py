@@ -28,7 +28,7 @@ from .data_guard import redact_sensitive_text
 from .perception import estimate_payload_tokens, finalize_perception_telemetry, json_bytes, refresh_perception_size
 from . import browser_activity, browser_tabs, safari_frames, browser_delta, visual_frame_gate
 from .chrome_background_bridge import chrome_background_bridge
-from .tool_cancellation import cancellable_sleep, cancellation_checkpoint
+from .tool_cancellation import cancellable_sleep, cancellation_checkpoint, cancellation_cleanup_scope
 from .workspace_arbitration import delegated_agent_identity, owner_takeover_block
 from .workflow_checkpoints import mark_not_executed
 from .tools_browser import (
@@ -4161,6 +4161,65 @@ def _read_text_js(options: Dict[str, Any]) -> str:
     })
 
 
+class _ReadScrollStopped(Exception):
+    """The browser refused to continue this read's scroll session."""
+
+
+def _load_read_screens(scroll: Callable[..., Dict[str, Any]], first: Dict[str, Any],
+                       already_settled: bool, started: float, timeout_s: float) -> Dict[str, Any]:
+    height, steps, settled, stopped = int(first.get("height") or 0), 0, 0, "end_of_page"
+    waited, still_loading = 0, int(first.get("busy_total", first.get("busy")) or 0)
+    quiet = 0  # steps in a row where the page neither grew nor showed a loading placeholder
+    ever_grew = False
+    # Placeholders that stayed through a full wait: the page does not finish them for us.
+    stuck, patience_s = 0, _READ_PLACEHOLDER_WAIT_S
+    whole_page_in_view = bool(first.get("at_end")) and not still_loading
+    if whole_page_in_view and not already_settled:
+        # Nothing to scroll; one short look tells whether more is still arriving.
+        cancellable_sleep(0.25)
+        look = scroll("check", check_height=height)
+        still_loading = int(look.get("busy_total", look.get("busy")) or 0)
+        whole_page_in_view = bool(look.get("at_end")) and not still_loading and int(look.get("height") or 0) <= height
+    while not whole_page_in_view:
+        cancellation_checkpoint()
+        if time.perf_counter() - started >= timeout_s:
+            stopped = "time_budget"
+            break
+        # One screen per step while anything may still load, so a section that loads when it comes
+        # into view is never jumped over; across a page where nothing loads, up to four screens,
+        # and more on a very long page that stayed quiet for a dozen screens.
+        loading = still_loading and still_loading != stuck
+        factor = 0.95 if loading else min(4.0 if quiet < 6 else 32.0, 0.95 * 2 ** (quiet // 2))
+        step = scroll("step", factor=factor)
+        steps += 1
+        # A skeleton on screen is content still arriving: stay until it is replaced (4 s at most).
+        waiting_since = time.perf_counter()
+        total_before = int(step.get("busy_total", step.get("busy")) or 0)
+        while (step.get("busy") and time.perf_counter() - waiting_since < patience_s
+               and time.perf_counter() - started < timeout_s):
+            cancellable_sleep(0.25)
+            step = scroll("check")
+            waited += 1
+        still_loading = int(step.get("busy_total", step.get("busy")) or 0)
+        grew = int(step.get("height") or 0) > height
+        ever_grew = ever_grew or grew
+        height = max(height, int(step.get("height") or 0))
+        if (step.get("busy") and still_loading >= total_before and not grew
+                and time.perf_counter() - waiting_since >= patience_s):
+            stuck, patience_s = still_loading, _READ_STUCK_PLACEHOLDER_WAIT_S
+        elif still_loading < stuck:
+            stuck, patience_s = 0, _READ_PLACEHOLDER_WAIT_S
+        quiet = 0 if grew or (still_loading and still_loading != stuck) else quiet + 1
+        if step.get("at_end"):
+            # At the bottom: wait for a loader; done once the page stops growing.
+            settled = 0 if grew else settled + 1
+            if settled >= 2:
+                break
+            cancellable_sleep(0.4 if ever_grew else 0.2)
+    return {"steps": steps, "height": height, "stopped": stopped, "waits": waited,
+            "still_loading": still_loading, "duration_ms": int((time.perf_counter() - started) * 1000)}
+
+
 def _read_action(
     settings: Settings, browser: str, action: Dict[str, Any], window_index: int,
     tab_index: Optional[int], tab_handle: Optional[str] = None,
@@ -4173,6 +4232,7 @@ def _read_action(
     timeout_s = max(0.5, min(float(action.get("timeout_s", 12)), 30.0))
     js_calls = 0
     loaded: Optional[Dict[str, Any]] = None
+    scroll_id: Optional[str] = None
     # A continuation reads the page as it already is. Never scroll an old
     # destination document when the caller supplied a content predicate.
     ready = action.get("ready")
@@ -4183,74 +4243,55 @@ def _read_action(
             return {**probe,"type":"read","_js_calls":js_calls}
     if action.get("load_more", True) is not False and offset == 0:
         started = time.perf_counter()
-        first = _run_json_js(settings, browser, _read_scroll_js({"phase": "start"}), window_index, tab_index, tab_handle)
-        js_calls += 1
-        origin, height, steps, settled, stopped = first.get("top", 0), int(first.get("height") or 0), 0, 0, "end_of_page"
-        waited, still_loading = 0, int(first.get("busy_total", first.get("busy")) or 0)
-        quiet = 0  # steps in a row where the page neither grew nor showed a loading placeholder
-        ever_grew = False
-        # Placeholders that stayed through a full wait: the page does not finish them for us.
-        stuck, patience_s = 0, _READ_PLACEHOLDER_WAIT_S
-        whole_page_in_view = bool(first.get("at_end")) and not still_loading
-        if whole_page_in_view and not action.get("_settled"):
-            # Nothing to scroll; one short look tells whether more is still arriving.
-            cancellable_sleep(0.25)
-            look = _run_json_js(settings, browser, _read_scroll_js({"phase": "check"}),
-                                window_index, tab_index, tab_handle)
+        scroll_id = uuid.uuid4().hex
+        released = False
+
+        def scroll(phase: str, **options: Any) -> Dict[str, Any]:
+            nonlocal js_calls, released
             js_calls += 1
-            still_loading = int(look.get("busy_total", look.get("busy")) or 0)
-            whole_page_in_view = not still_loading and int(look.get("height") or 0) <= height
-        while not whole_page_in_view:
-            cancellation_checkpoint()
-            if time.perf_counter() - started >= timeout_s:
-                stopped = "time_budget"
-                break
-            # One screen per step while anything may still load, so a section that loads when it comes
-            # into view is never jumped over; across a page where nothing loads, up to four screens,
-            # and more on a very long page that stayed quiet for a dozen screens.
-            loading = still_loading and still_loading != stuck
-            factor = 0.95 if loading else min(4.0 if quiet < 6 else 32.0, 0.95 * 2 ** (quiet // 2))
-            step = _run_json_js(settings, browser, _read_scroll_js({"phase": "step", "factor": factor}),
-                                window_index, tab_index, tab_handle)
-            js_calls += 1
-            steps += 1
-            if not step.get("ok"):
-                stopped = "scroll_failed"
-                break
-            # A skeleton on screen is content still arriving: stay until it is replaced (4 s at most).
-            waiting_since = time.perf_counter()
-            total_before = int(step.get("busy_total", step.get("busy")) or 0)
-            while (step.get("busy") and time.perf_counter() - waiting_since < patience_s
-                   and time.perf_counter() - started < timeout_s):
-                cancellable_sleep(0.25)
-                step = _run_json_js(settings, browser, _read_scroll_js({"phase": "check"}),
-                                    window_index, tab_index, tab_handle)
-                js_calls += 1
-                waited += 1
-            still_loading = int(step.get("busy_total", step.get("busy")) or 0)
-            grew = int(step.get("height") or 0) > height
-            ever_grew = ever_grew or grew
-            height = max(height, int(step.get("height") or 0))
-            if (step.get("busy") and still_loading >= total_before and not grew
-                    and time.perf_counter() - waiting_since >= patience_s):
-                stuck, patience_s = still_loading, _READ_STUCK_PLACEHOLDER_WAIT_S
-            elif still_loading < stuck:
-                stuck, patience_s = 0, _READ_PLACEHOLDER_WAIT_S
-            quiet = 0 if grew or (still_loading and still_loading != stuck) else quiet + 1
-            if step.get("at_end"):
-                # At the bottom: wait for a loader; done once the page stops growing.
-                settled = 0 if grew else settled + 1
-                if settled >= 2:
-                    break
-                cancellable_sleep(0.4 if ever_grew else 0.2)
-        if steps:
-            _run_json_js(settings, browser, _read_scroll_js({"phase": "restore", "top": origin}),
-                         window_index, tab_index, tab_handle)
-            js_calls += 1
-        # still_loading > 0: placeholders were left on the page, so part of it may not be in the text.
-        loaded = {"steps": steps, "height": height, "stopped": stopped, "waits": waited,
-                  "still_loading": still_loading, "duration_ms": int((time.perf_counter() - started) * 1000)}
-    out = _run_content_ready(settings, browser, _read_text_js({"offset": offset, "max_chars": max_chars,
+            result = _run_json_js(settings, browser, _read_scroll_js({"phase": phase, "id": scroll_id, **options}),
+                                  window_index, tab_index, tab_handle)
+            if not result.get("ok"):
+                reason = str(result.get("error") or "read_scroll_failed")
+                # These replies guarantee that this read no longer owns anything to restore.
+                released = reason in {"read_scroll_stale", "read_scroll_interrupted", "read_scroll_in_use"}
+                raise _ReadScrollStopped(reason)
+            released = bool(result.get("released"))
+            return result
+
+        def restore() -> None:
+            if released:
+                return
+            # Bounded, token-guarded cleanup also runs on cancellation/timeouts. It
+            # never resolves another panel and never overwrites a changed scrollTop.
+            previous = getattr(_TRANSPORT, "content_deadline", None)
+            deadline = time.monotonic() + 2.0
+            _TRANSPORT.content_deadline = min(previous, deadline) if previous is not None else deadline
+            try:
+                with cancellation_cleanup_scope():
+                    scroll("restore")
+            finally:
+                _TRANSPORT.content_deadline = previous
+
+        try:
+            try:
+                already_settled = bool(action.get("_settled"))
+                first = scroll("start", settled=already_settled)
+                loaded = _load_read_screens(scroll, first, already_settled, started, timeout_s)
+                for field in ("panel_searches", "candidates_examined", "target_kind"):
+                    if field in first:
+                        loaded[field] = first[field]
+            except BaseException:
+                # A refused restore must not replace the original cancellation/error.
+                try:
+                    restore()
+                except Exception:
+                    pass
+                raise
+            restore()
+        except _ReadScrollStopped as exc:
+            return {"ok": False, "type": "read", "error": str(exc), "complete": False, "_js_calls": js_calls}
+    out = _run_content_ready(settings, browser, _read_text_js({"offset": offset, "max_chars": max_chars, "scroll_id": scroll_id,
                                                                "links": action.get("links", True) is not False}),
                              ready, window_index, tab_index, tab_handle)
     js_calls += int(out.pop("_js_calls",1))
