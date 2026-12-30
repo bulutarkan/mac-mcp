@@ -2,7 +2,7 @@
 var h2c=window.__RASTERIZER__;
 var stateKey=__STATE_KEY__;
 if(typeof h2c!=="function") return JSON.stringify({ok:false,error:"rasterizer_unavailable"});
-var mode=__MODE__, elementId=__ELEMENT_ID__;
+var mode=__MODE__, elementId=__ELEMENT_ID__, priorDigest=__PREVIOUS_FRAME_DIGEST__;
 var agent=window.__macMcpBrowserAgent;
 var target=document.documentElement;
 if(mode==="element"){
@@ -73,7 +73,16 @@ h2c(target,opts).then(function(canvas){
     }
     var meta=window[stateKey].meta;
     meta.output_width=output.width;meta.output_height=output.height;meta.elapsed_ms=Date.now()-started;meta.data_url_chars=data.length;
-    window[stateKey]={status:"done",meta:meta,data:data};
+    // Always rasterize a fresh frame. Only transfer suppression is allowed,
+    // and only after exact SHA-256 equality of the current encoded JPEG.
+    if(priorDigest && globalThis.crypto && crypto.subtle && typeof TextEncoder==="function"){
+      crypto.subtle.digest("SHA-256",new TextEncoder().encode(data)).then(function(buffer){
+        var digest=Array.from(new Uint8Array(buffer)).map(function(v){return v.toString(16).padStart(2,"0");}).join("");
+        if(!window[stateKey])return;
+        if(digest===priorDigest){meta.frame_digest=digest;meta.frame_unchanged=true;window[stateKey]={status:"done",meta:meta,data:""};}
+        else window[stateKey]={status:"done",meta:meta,data:data};
+      }).catch(function(){if(window[stateKey])window[stateKey]={status:"done",meta:meta,data:data};});
+    }else window[stateKey]={status:"done",meta:meta,data:data};
   }catch(e){window[stateKey]={status:"error",error:String(e&&e.message||e)};}
 }).catch(function(e){window[stateKey]={status:"error",error:String(e&&e.message||e)};});
 return JSON.stringify({ok:true,status:"running",mode:mode,source_width:sourceW,source_height:sourceH,scale:scale,truncated:truncated});

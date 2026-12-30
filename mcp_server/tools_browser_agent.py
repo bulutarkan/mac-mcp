@@ -26,7 +26,7 @@ from .computer_use_perf import record_computer_use_sample
 from . import decision_engine
 from .data_guard import redact_sensitive_text
 from .perception import estimate_payload_tokens, finalize_perception_telemetry, json_bytes, refresh_perception_size
-from . import browser_activity, browser_tabs, safari_frames, browser_delta
+from . import browser_activity, browser_tabs, safari_frames, browser_delta, visual_frame_gate
 from .chrome_background_bridge import chrome_background_bridge
 from .tool_cancellation import cancellable_sleep, cancellation_checkpoint
 from .workspace_arbitration import delegated_agent_identity, owner_takeover_block
@@ -695,6 +695,7 @@ def _dom_capture_start_js(
     mode: str,
     element_id: Optional[str],
     state_key: Optional[str] = None,
+    previous_digest: str = "",
 ) -> str:
     state_key = state_key or f"{_DOM_CAPTURE_STATE_PREFIX}_{uuid.uuid4().hex}"
     mode_js = json.dumps(mode)
@@ -706,6 +707,7 @@ def _dom_capture_start_js(
         "__ELEMENT_ID__": element_js,
         "__MAX_CSS_HEIGHT__": str(_DOM_CAPTURE_MAX_CSS_HEIGHT),
         "__MAX_DATA_URL_CHARS__": str(_DOM_CAPTURE_MAX_DATA_URL_CHARS),
+        "__PREVIOUS_FRAME_DIGEST__": json.dumps(previous_digest),
     })
 
 
@@ -730,6 +732,8 @@ def _capture_dom_visual(
     window_index: int,
     tab_index: Optional[int],
     tab_handle: Optional[str] = None,
+    previous_digest: str = "",
+    record_digest: bool = False,
 ) -> Tuple[Optional[bytes], Optional[str], Dict[str, Any]]:
     with _tab_lease(browser, tab_handle, window_index, tab_index) as target:
         return _capture_dom_visual_locked(
@@ -739,6 +743,8 @@ def _capture_dom_visual(
             window_index=target.window_index,
             tab_index=target.tab_index,
             tab_handle=target.tab_handle,
+            **({"previous_digest": previous_digest} if previous_digest else {}),
+            **({"record_digest": True} if record_digest else {}),
         )
 
 
@@ -749,6 +755,8 @@ def _capture_dom_visual_locked(
     window_index: int,
     tab_index: Optional[int],
     tab_handle: str,
+    previous_digest: str = "",
+    record_digest: bool = False,
 ) -> Tuple[Optional[bytes], Optional[str], Dict[str, Any]]:
     meta: Dict[str, Any] = {
         "mode": mode,
@@ -783,7 +791,7 @@ def _capture_dom_visual_locked(
             return None, f"Render not ready: {reason_code}", meta
         started_raw = _execute_js_unbounded(
             browser,
-            _dom_capture_start_js(mode, element_id, state_key),
+            _dom_capture_start_js(mode, element_id, state_key, previous_digest=previous_digest),
             window_index=window_index,
             tab_index=tab_index,
             tab_handle=tab_handle,
@@ -852,6 +860,11 @@ def _capture_dom_visual_locked(
 
         if isinstance(finished.get("meta"), dict):
             meta.update(finished["meta"])
+        if previous_digest and meta.get("frame_unchanged") is True and meta.get("frame_digest") == previous_digest:
+            meta["bytes"] = 0
+            return None, None, meta
+        # Ignore any unexpected reuse claim and require a normal image.
+        meta.pop("frame_unchanged", None)
         data_url = str(finished.get("data") or "")
         prefix = "data:image/jpeg;base64,"
         if not data_url.startswith(prefix):
@@ -863,6 +876,8 @@ def _capture_dom_visual_locked(
         if not image_data:
             return None, "DOM screenshot returned empty image data.", meta
         meta["bytes"] = len(image_data)
+        if record_digest:
+            meta["frame_digest"] = hashlib.sha256(data_url.encode("ascii")).hexdigest()
         return image_data, None, meta
     except HTTPException as exc:
         return None, str(exc.detail), meta
@@ -1461,6 +1476,14 @@ def _browser_observe_locked(
                 "h": int((payload.get("viewport") or {}).get("h") or 1),
             }
 
+        gate_key = None
+        prior_visual = None
+        if tab_handle and visual == "viewport" and visual_frame_gate.enabled():
+            context = json.dumps({k: payload.get(k) for k in ("url", "viewport", "scroll")}, sort_keys=True)
+            gate_key = visual_frame_gate.key_for(_perception_owner_key(), browser, tab_handle,
+                                                 current_frame_scope() or "", visual, element_id or "", context)
+            if previous_observation_id and _browser_observation_owned_by_current(previous_observation_id):
+                prior_visual = visual_frame_gate.previous(gate_key, previous_observation_id)
         image_data, image_error, capture_meta = _capture_dom_visual(
             browser=browser,
             mode=visual,
@@ -1468,10 +1491,20 @@ def _browser_observe_locked(
             window_index=window_index,
             tab_index=tab_index,
             tab_handle=tab_handle,
+            **({"previous_digest": prior_visual[0]} if prior_visual else {}),
+            **({"record_digest": True} if gate_key else {}),
         )
+        reused = bool(prior_visual and capture_meta.get("frame_unchanged") is True
+                      and capture_meta.get("frame_digest") == prior_visual[0])
+        if gate_key and (image_data or reused):
+            visual_frame_gate.remember(gate_key, str(payload.get("observation_id") or ""),
+                                       str(capture_meta.get("frame_digest") or ""),
+                                       str(prior_visual[1] if reused else payload.get("observation_id") or ""))
         payload["visual"] = {
             "mode": visual,
-            "ok": image_data is not None,
+            "ok": image_data is not None or reused,
+            **({"frame_unchanged": True, "image_sent": False, "reuse_observation_id": prior_visual[1]}
+               if reused else {}),
             "rect": target_rect,
             "mime_type": "image/jpeg" if image_data else None,
             "capture_method": capture_meta.get("capture_method"),
