@@ -27,3 +27,17 @@ class SafeActivationTests(unittest.TestCase):
         rows=[{"element_id":"wrong", "text":"Dil (Platform / cihaz)", "actionable":True},
               {"element_id":"right", "text":"Platform (Platform / cihaz)", "actionable":True}]
         self.assertEqual(agent._own_name_priority(rows,"Platform",None),[rows[1]])
+
+    def test_only_verified_prior_option_can_authorize_popup_escape(self):
+        prev={"ok":True,"type":"click","verification":"state_changed","resolved_target":{"role":"option","element_id":"opt"}}
+        failed={"ok":False,"error":"element_not_ready","reason_code":"ELEMENT_OCCLUDED"}
+        self.assertEqual(agent._selected_popup_candidate(prev,failed),"opt")
+        for value in ({"ok":False},{"verification":"dom_mutated"},{"type":"type"},{"resolved_target":{"role":"button","element_id":"opt"}}):
+            self.assertIsNone(agent._selected_popup_candidate({**prev,**value},failed))
+        self.assertIsNone(agent._selected_popup_candidate(prev,{**failed,"reason_code":"ELEMENT_OUTSIDE_MODAL_SCOPE"}))
+
+    def test_ready_requires_explicit_selector_and_bounded_timeout(self):
+        self.assertIsNone(agent._content_ready_problem({"selector":"h1","text":"Expected","timeout_s":3}))
+        for bad in ({},{"selector":""},{"selector":"h1","timeout_s":99},{"selector":"h1","text":{}},
+                    {"selector":"h1","unexpected":"x"}):
+            self.assertIsNotNone(agent._content_ready_problem(bad))

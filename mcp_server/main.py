@@ -270,6 +270,7 @@ BROWSER_ACT_DESCRIPTION = (
     "the result, not with another observe. "
     "A click that opens a popup or target=_blank tab: follow it with wait for='new_tab' (optional url_contains); it returns "
     "the new tab_handle without activating it, or ambiguous_new_tabs / NO_NEW_TAB. "
+    "Read/extract may use ready={selector, text?, url_contains?, reject_text?, absent_selector?, timeout_s?}: no data is returned unless the destination content matches. "
     "Reading a page: {type:'read'} returns all the text the page shows in one action (content that loads on scroll "
     "included; offset=next_offset continues a longer page, load_more:false reads it as it is). It scrolls to load and "
     "then the page is put back where it was. {type:'network'} lists the tab's recent requests (method, URL with "
@@ -2505,7 +2506,8 @@ def create_app():
             # The tab is gone afterwards, so there is nothing to click on from here.
             work_actions = [{"links": False, **action} if action.get("type") == "read" else action for action in work_actions]
         semantic_fields = semantic_extract_fields(extract) if extract is not None else None
-        automatic_actions = (1 if semantic_fields else 0) + (1 if (url or opened) and wait_after_open else 0)
+        explicit_destination = bool(work_actions and work_actions[0].get("ready"))
+        automatic_actions = (1 if semantic_fields else 0) + (1 if (url or opened) and wait_after_open and not explicit_destination else 0)
         if len(work_actions) + automatic_actions > 20:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "browser_do transaction may contain at most 20 actions including automatic wait/extract actions.")
         # close_after closes the tab this call opens: without a url no tab is opened, and finding that out after
@@ -2528,7 +2530,7 @@ def create_app():
             handle = opened.get("tab_handle") or handle
             if offer_own_tab and url:
                 reusable = browser_tabs.own_open_tab_on_site(browser, url, exclude=handle)
-            if wait_after_open:
+            if wait_after_open and not explicit_destination:
                 work_actions.insert(0, {"type": "wait", "for": "network_idle", "timeout_s": 4, "stable_ms": 300,
                                         "content_settle": True, "required": False})
         if semantic_fields:

@@ -1,0 +1,13 @@
+<!doctype html><meta charset="utf-8"><title>Reliability Fixture</title>
+<style>#apply{position:absolute;left:100px;top:160px;width:120px;height:40px}
+#popup{position:absolute;left:60px;top:100px;width:240px;height:160px;background:white;border:2px solid black;z-index:2}
+#selected{position:absolute;left:20px;top:10px;width:140px;height:32px}</style>
+<h1 id="content">Old report</h1>
+<button id="go">Route</button><button id="trigger">No selection</button><button id="apply">Apply</button>
+<div id="popup" role="menu"><button id="selected" role="option" aria-selected="false">iOS</button></div>
+<script>let applied=0,escaped=0;
+go.onclick=()=>{history.pushState({},'', '#new');setTimeout(()=>content.textContent='New report',850)};
+selected.onclick=()=>{selected.setAttribute('aria-selected','true');trigger.textContent='iOS'};
+popup.addEventListener('keydown',e=>{if(e.key==='Escape'){escaped++;popup.remove()}});
+apply.onclick=()=>{applied++;apply.textContent='Applied'};
+</script>

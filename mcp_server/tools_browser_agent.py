@@ -2626,6 +2626,58 @@ return __mcpB64({{ok:true,element_id:__mcpId(el,s),key:spec.key,keydown_handled:
 }})()'''
 
 
+def _selected_popup_candidate(previous: Dict[str, Any], failed: Dict[str, Any]) -> Optional[str]:
+    """Only a verified selection in this batch may justify an automatic Escape."""
+    chosen = previous.get("resolved_target") or {}
+    if (not previous.get("ok") or previous.get("type") != "click" or chosen.get("role") not in {"option", "menuitemcheckbox"}
+            or previous.get("verification") not in {"state_changed", "async_state_changed"}
+            or failed.get("error") != "element_not_ready" or not _fill_occluded(failed)):
+        return None
+    return str(chosen.get("element_id") or "") or None
+
+
+def _guarded_popup_escape_js(selected_id: str, target_id: str, check: bool = False, label: str = "") -> str:
+    """Recheck exact selected option and covered target in the same page script as Escape."""
+    selected, target = json.dumps(selected_id), json.dumps(target_id)
+    label_js = json.dumps(label)
+    check_js = "true" if check else "false"
+    return rf'''(function(){{
+{_browser_state_bootstrap()}
+function ret(o){{return btoa(unescape(encodeURIComponent(JSON.stringify(o))));}}
+var s=__mcpState(), selected=__mcpRecoverElement({selected},s), target=__mcpRecoverElement({target},s), check={check_js}, label={label_js};
+if(!target||!target.isConnected||__mcpTopBlockingModal())return ret({{ok:false,reason:'modal_or_stale_target'}});
+function parent(el,role){{while(el&&el.nodeType===1){{if(__mcpRole(el)===role)return el;el=__mcpParent(el);}}return null;}}
+function name(el){{return String(__mcpText(el)||'').replace(/\s+/g,' ').trim().toLowerCase();}}
+if(check){{
+  var menu=selected&&(parent(selected,'menu')||parent(selected,'listbox'));
+  if(menu&&__mcpVisible(menu))return ret({{ok:false,reason:'popup_still_open'}});
+  var wanted=String(label||'').trim().toLowerCase();
+  var retained=!!wanted&&__mcpQueryAll('button,[role=combobox]').some(function(el){{
+    return el!==target&&__mcpSemanticVisible(el)&&!parent(el,'listbox')&&!parent(el,'menu')&&name(el)===wanted;
+  }});
+  var rd=__mcpElementReadinessOnce(target,'click',0);
+  return ret({{ok:!!(retained&&rd.ready),retained:retained,ready:!!rd.ready}});
+}}
+if(!selected||!selected.isConnected||['option','menuitemcheckbox'].indexOf(__mcpRole(selected))<0||
+   !(selected.getAttribute('aria-selected')==='true'||selected.getAttribute('aria-checked')==='true'))
+  return ret({{ok:false,reason:'selection_not_verified'}});
+var menu=parent(selected,'menu')||parent(selected,'listbox');
+if(!menu||!__mcpVisible(menu)||parent(menu,'dialog')||parent(menu,'alertdialog'))return ret({{ok:false,reason:'not_transient_menu'}});
+var rd=__mcpElementReadinessOnce(target,'click',0);
+if(rd.reason_code!=='ELEMENT_OCCLUDED'||!rd.hit_target)return ret({{ok:false,reason:'not_occluded'}});
+var hit=__mcpRecoverElement(rd.hit_target.element_id,s);
+// Angular CDK's transparent backdrop is a sibling of the menu pane inside the same popover.
+var ownBackdrop=!!(hit&&hit.matches('.cdk-overlay-backdrop.cdk-overlay-transparent-backdrop.cdk-overlay-backdrop-showing')&&
+  hit.closest('.cdk-overlay-popover')&&hit.closest('.cdk-overlay-popover')===menu.closest('.cdk-overlay-popover'));
+if(!hit||(!__mcpComposedContains(menu,hit)&&!ownBackdrop)||__mcpComposedContains(menu,target))return ret({{ok:false,reason:'unrelated_cover'}});
+var el=selected, active=document.activeElement;
+if(active&&__mcpComposedContains(menu,active))el=active;
+var win=__mcpOwnerWindow(el),spec={{key:'Escape',code:'Escape',keyCode:27,bubbles:true,cancelable:true,composed:true}};
+for(var type of ['keydown','keyup']){{var ev=new win.KeyboardEvent(type,spec);try{{Object.defineProperty(ev,'keyCode',{{get:function(){{return 27;}}}});Object.defineProperty(ev,'which',{{get:function(){{return 27;}}}});}}catch(e){{}}el.dispatchEvent(ev);}}
+return ret({{ok:true,dispatched:true,popup_id:__mcpId(menu,s)}});
+}})()'''
+
+
 def _dom_key_action(
     settings: Settings,
     browser: str,
@@ -3560,6 +3612,65 @@ def _extract_action_js(fields: List[Dict[str, Any]], max_chars: int) -> str:
         "__BUDGET__": str(budget),
     })
 
+def _content_ready_problem(value: Any) -> Optional[str]:
+    if not isinstance(value, dict) or set(value) - {"selector", "text", "url_contains", "reject_text", "absent_selector", "timeout_s"}:
+        return "ready needs selector and optional text, url_contains, reject_text, absent_selector, timeout_s"
+    if not isinstance(value.get("selector"), str) or not value["selector"].strip() or len(value["selector"]) > 1000:
+        return "ready.selector must identify the new page content"
+    for key in ("text", "url_contains", "reject_text", "absent_selector"):
+        if key in value and (not isinstance(value[key], str) or not value[key].strip() or len(value[key]) > 500):
+            return f"ready.{key} must be a non-empty string of at most 500 characters"
+    timeout = value.get("timeout_s", 5)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0.1 <= timeout <= 15:
+        return "ready.timeout_s must be between 0.1 and 15 seconds"
+    return None
+
+
+def _content_ready_js(ready: Dict[str, Any], script: str) -> str:
+    """Never read data until the explicit destination-content predicate is true, in the same JS call."""
+    spec = json.dumps(ready, ensure_ascii=False)
+    return rf'''(function(){{
+var spec={spec};
+function ret(o){{return btoa(unescape(encodeURIComponent(JSON.stringify(o))));}}
+var nodes=[];
+try{{nodes=Array.from(document.querySelectorAll(spec.selector));}}catch(e){{return ret({{ok:false,_content_wait:true,reason:'invalid_selector'}});}}
+function norm(t){{return String(t||'').normalize('NFKC').replace(/\s+/g,' ').trim().toLowerCase();}}
+function visible(n){{try{{var r=n.getBoundingClientRect(),st=getComputedStyle(n);return n.isConnected&&r.width>0&&r.height>0&&st.display!=='none'&&st.visibility!=='hidden'&&st.opacity!=='0'&&!n.closest('[aria-hidden=true],[inert]');}}catch(e){{return false;}}}}
+var blocked=false;
+if(spec.absent_selector){{try{{blocked=Array.from(document.querySelectorAll(spec.absent_selector)).some(visible);}}catch(e){{return ret({{ok:false,_content_wait:true,reason:'invalid_selector'}});}}}}
+if(blocked)return ret({{ok:false,_content_wait:true,reason:'destination_loading'}});
+var urlOk=!spec.url_contains||location.href.indexOf(spec.url_contains)>=0;
+var ready=urlOk&&nodes.some(function(n){{if(!visible(n))return false;var text=norm(n.innerText||n.textContent);
+  return (!spec.text||text.indexOf(norm(spec.text))>=0)&&(!spec.reject_text||text.indexOf(norm(spec.reject_text))<0);}});
+if(!ready)return ret({{ok:false,_content_wait:true,reason:urlOk?'destination_content_pending':'destination_url_pending'}});
+return ({script.strip().rstrip(';')});
+}})()'''
+
+
+def _run_content_ready(settings: Settings, browser: str, script: str, ready: Optional[Dict[str, Any]],
+                       window_index: int, tab_index: Optional[int], tab_handle: Optional[str]) -> Dict[str, Any]:
+    if not ready:
+        out = _run_json_js(settings, browser, script, window_index, tab_index, tab_handle)
+        out["_js_calls"] = 1
+        return out
+    started = time.monotonic()
+    deadline = started + float(ready.get("timeout_s", 5))
+    calls = 0
+    guarded = _content_ready_js(ready, script)
+    while True:
+        cancellation_checkpoint()
+        out = _run_json_js(settings, browser, guarded, window_index, tab_index, tab_handle)
+        calls += 1
+        if not out.pop("_content_wait", False):
+            out.update(_js_calls=calls, destination_ready=True, readiness_ms=int((time.monotonic()-started)*1000))
+            return out
+        if out.get("reason") == "invalid_selector" or time.monotonic() >= deadline:
+            return {"ok":False,"error":"destination_content_not_ready","reason_code":"DESTINATION_CONTENT_NOT_READY",
+                    "reason":out.get("reason"),"destination_ready":False,"_js_calls":calls,
+                    "readiness_ms":int((time.monotonic()-started)*1000),"automatic_retry":False}
+        cancellable_sleep(min(0.2, max(0.0, deadline-time.monotonic())))
+
+
 def _extract_action(
     settings: Settings,
     browser: str,
@@ -3572,11 +3683,9 @@ def _extract_action(
     problem = _extract_fields_problem(fields)
     if problem:
         return {"ok": False, "type": "extract", "error": "invalid_extract_fields", "detail": problem, "_js_calls": 0}
-    out = _run_json_js(
-        settings, browser, _extract_action_js(fields, int(action.get("max_chars", 4000))),
-        window_index, tab_index, tab_handle,
-    )
-    out["_js_calls"] = 1
+    out = _run_content_ready(settings, browser, _extract_action_js(fields, int(action.get("max_chars", 4000))),
+                             action.get("ready"), window_index, tab_index, tab_handle)
+    out.setdefault("type", "extract")
     return out
 
 
@@ -4024,7 +4133,14 @@ def _read_action(
     timeout_s = max(0.5, min(float(action.get("timeout_s", 12)), 30.0))
     js_calls = 0
     loaded: Optional[Dict[str, Any]] = None
-    # A continuation reads the page as it already is.
+    # A continuation reads the page as it already is. Never scroll an old
+    # destination document when the caller supplied a content predicate.
+    ready = action.get("ready")
+    if ready and action.get("load_more", True) is not False and offset == 0:
+        probe = _run_content_ready(settings,browser,_NOTHING_JS,ready,window_index,tab_index,tab_handle)
+        js_calls += int(probe.pop("_js_calls",0))
+        if not probe.get("ok"):
+            return {**probe,"type":"read","_js_calls":js_calls}
     if action.get("load_more", True) is not False and offset == 0:
         started = time.perf_counter()
         first = _run_json_js(settings, browser, _read_scroll_js({"phase": "start"}), window_index, tab_index, tab_handle)
@@ -4094,10 +4210,10 @@ def _read_action(
         # still_loading > 0: placeholders were left on the page, so part of it may not be in the text.
         loaded = {"steps": steps, "height": height, "stopped": stopped, "waits": waited,
                   "still_loading": still_loading, "duration_ms": int((time.perf_counter() - started) * 1000)}
-    out = _run_json_js(settings, browser, _read_text_js({"offset": offset, "max_chars": max_chars,
-                                                         "links": action.get("links", True) is not False}),
-                       window_index, tab_index, tab_handle)
-    js_calls += 1
+    out = _run_content_ready(settings, browser, _read_text_js({"offset": offset, "max_chars": max_chars,
+                                                               "links": action.get("links", True) is not False}),
+                             ready, window_index, tab_index, tab_handle)
+    js_calls += int(out.pop("_js_calls",1))
     out.setdefault("type", "read")
     if loaded is not None:
         out["loaded"] = loaded
@@ -4885,6 +5001,11 @@ def _exact_target_collision(action: Dict[str, Any], query: str, text: Optional[s
         return []
     label = str(text or query or "")
     rows = [row for row in matches if row.get("actionable") and _exact_control_name(row, label)]
+    if len(rows) < 2:
+        actionable = [row for row in matches if row.get("actionable")]
+        best_score = max((float(row.get("confidence") or 0.0) for row in actionable), default=0)
+        rows = [row for row in actionable if best_score >= decision_engine.AMBIGUITY_FLOOR and
+                float(row.get("confidence") or 0.0) >= best_score - 0.001]
     if len({row.get("element_id") for row in rows}) > 1:
         return [{key: row.get(key) for key in ("element_id", "role", "tag", "text", "aria_label", "placeholder")}
                 for row in rows[:6]]
@@ -4952,7 +5073,7 @@ _NON_MUTATING_ACT_TYPES = {"wait", "extract", "read", "network", "pdf"}
 # was refused before anything was sent. With every earlier step verified, the outcome of the
 # call is known (outcome_unknown=false), so a delegated agent is not locked out by it.
 _KNOWN_FAILURE_ERRORS = frozenset({
-    "target_not_found", "target_ambiguous", "within_anchor_ambiguous", "within_anchor_not_found", "option_not_found",
+    "target_not_found", "target_ambiguous", "destination_content_not_ready", "within_anchor_ambiguous", "within_anchor_not_found", "option_not_found",
     "element_not_ready", "stale_observation", "field_not_found", "invalid_input_mode",
     "trusted_input_not_supported_for_action", "post_field_not_found", "post_field_ambiguous",
     "post_field_outside_item", "post_submit_not_found", "post_submit_ambiguous", "chrome_debugger_blocked",
@@ -5450,6 +5571,10 @@ def normalize_act_actions(actions: List[Dict[str, Any]]) -> List[Dict[str, Any]]
             if problem or not str(action.get("selector") or "").strip() or not str(action.get("selected_selector") or "").strip():
                 raise mark_not_executed(HTTPException(status.HTTP_400_BAD_REQUEST,
                     f"actions[{index}] (autocomplete_many) requires selector and 1-10 unique values: {problem or 'selector/selected_selector missing'}"))
+        if "ready" in action:
+            problem = _content_ready_problem(action["ready"]) if typ in {"read","extract"} else "ready is only supported on read or extract"
+            if problem:
+                raise mark_not_executed(HTTPException(status.HTTP_400_BAD_REQUEST, f"actions[{index}] {problem}"))
         if typ == "extract":
             problem = _extract_fields_problem(action.get("fields"))
             if problem:
@@ -5819,7 +5944,7 @@ def _browser_act_locked(
         matches = _own_name_priority(matches, query, match_text)
         collision = _exact_target_collision(action, query, match_text, matches)
         if collision:
-            return dict(action), {"ok": False, "error": "target_ambiguous", "reason_code": "EXACT_TARGET_COLLISION",
+            return dict(action), {"ok": False, "error": "target_ambiguous", "reason_code": "EXACT_TARGET_COLLISION" if all(_exact_control_name(row, str(match_text or query or "")) for row in collision) else "EQUAL_TARGET_MATCHES",
                                   "matches": collision, "automatic_retry": False,
                                   "hint": "Use the exact placeholder, a unique within anchor, or one element_id; no input was sent."}
         chosen = _decide_browser_target(action, query, role, match_text, matches)
@@ -6389,8 +6514,8 @@ def _browser_act_locked(
             "until": time.monotonic() + _NAVIGATION_WAIT_S,
         } if left_page else None
         following = actions[position + 1] if position + 1 < len(actions) else None
-        if isinstance(following, dict) and str(following.get("type") or "").lower() in {"wait", "dialog"}:
-            return  # the caller says what to wait for
+        if isinstance(following, dict) and (str(following.get("type") or "").lower() in {"wait", "dialog"} or following.get("ready")):
+            return  # the caller supplied an explicit destination predicate, or says what to wait for
         if following is None and return_state == "none":
             return
         in_flight = []
@@ -6637,6 +6762,31 @@ def _browser_act_locked(
                             "reason_code": stale_result.get("reason_code"),
                             **({"via": rebind_via} if rebind_via != "caller_locator" else {}),
                         }
+                    # A prior option selection in this explicit chain may leave its own list open.
+                    # Nothing was sent to the covered target; verify and dismiss just that list once.
+                    previous = results[-1] if results else {}
+                    selected_id = _selected_popup_candidate(previous, action_result)
+                    if selected_id and typ == "click" and work_action.get("element_id") and not decision_engine.is_risky_label(
+                            work_action.get("query"), (resolved_target or {}).get("text")):
+                        target_id = str(work_action["element_id"])
+                        selected_label = str((previous.get("resolved_target") or {}).get("text") or "")
+                        fresh_target, blocked = revalidate_mutation("key")
+                        if blocked is None:
+                            dismissed = _run_json_js(settings, browser, _guarded_popup_escape_js(selected_id, target_id),
+                                                     window_index, tab_index, tab_handle, prevalidated_target=fresh_target)
+                            internal_js_calls += 1
+                            if dismissed.get("dispatched"):
+                                cancellable_sleep(0.15)
+                                checked = _run_json_js(settings, browser, _guarded_popup_escape_js(selected_id, target_id, True, selected_label),
+                                                       window_index, tab_index, tab_handle)
+                                internal_js_calls += 1
+                                if checked.get("ok"):
+                                    action_result = _verified_dom_action(settings, browser, work_action, None, window_index, tab_index,
+                                                                         tab_handle, mutation_revalidator=revalidate_mutation)
+                                    internal_js_calls += int(action_result.pop("_js_calls", 0))
+                                    action_result["transient_menu_dismissed"] = True
+                                else:
+                                    action_result["transient_menu_dismissal_unconfirmed"] = True
                     action_result.pop("_compact_state", None)
                     if resolved_target:
                         action_result["resolved_target"] = {

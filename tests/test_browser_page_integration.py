@@ -236,6 +236,54 @@ class BrowserPageIntegrationTests(unittest.TestCase):
         self.assertTrue(matches, f"nothing actionable matches {query!r}")
         return matches[0]
 
+    def test_guarded_popup_dismisses_only_verified_own_menu(self) -> None:
+        tools = self.tools("reliability.html")
+        result = tools.act([{"type":"click","query":"iOS","role":"option"},
+                            {"type":"click","query":"Apply","role":"button"}])
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["actions"][1]["transient_menu_dismissed"], result)
+        self.assertEqual([1,1], tools.page.js("[escaped,applied]"))
+
+    def test_unselected_or_modal_popup_is_not_dismissed(self) -> None:
+        tools = self.tools("reliability.html")
+        result = tools.act([{"type":"click","query":"Apply","role":"button"}])
+        self.assertFalse(result["ok"])
+        self.assertEqual([0,0], tools.page.js("[escaped,applied]"))
+        tools.page.js("popup.setAttribute('role','alertdialog');popup.setAttribute('aria-modal','true');1")
+        result = tools.act([{"type":"click","query":"iOS","role":"option"},
+                            {"type":"click","query":"Apply","role":"button"}])
+        self.assertFalse(result["ok"])
+        self.assertEqual([0,0], tools.page.js("[escaped,applied]"))
+
+    def test_destination_read_guard_blocks_old_spa_data_and_exits_when_ready(self) -> None:
+        tools = self.tools("reliability.html")
+        tools.page.js("history.pushState({},'', '#new');1")
+        cold = tools.act([{"type":"read","load_more":False,
+                           "ready":{"selector":"#content","text":"New report","url_contains":"#new","timeout_s":0.2}}])
+        self.assertFalse(cold["ok"],cold)
+        self.assertEqual("destination_content_not_ready",cold["actions"][0]["error"])
+        self.assertNotIn("text",cold["actions"][0])
+        tools.page.js("setTimeout(()=>content.textContent='New report',700);1")
+        fresh = tools.act([{"type":"read","load_more":False,
+                            "ready":{"selector":"#content","text":"New report","reject_text":"Old report",
+                                     "url_contains":"#new","timeout_s":3}}])
+        self.assertTrue(fresh["ok"],fresh)
+        self.assertIn("New report",fresh["actions"][0]["text"])
+        self.assertTrue(fresh["actions"][0]["destination_ready"])
+
+    def test_destination_guard_waits_for_named_loader_not_network_idle(self) -> None:
+        tools = self.tools("reliability.html")
+        tools.page.js("document.body.appendChild(Object.assign(document.createElement('div'),{id:'loading',textContent:'Loading'}));1")
+        outcome = tools.act([{"type":"read","load_more":False,"ready":{"selector":"h1","text":"Old report",
+                              "absent_selector":"#loading","timeout_s":0.2}}])
+        self.assertFalse(outcome["ok"],outcome)
+        self.assertEqual("destination_loading",outcome["actions"][0]["reason"])
+        tools.page.js("setTimeout(()=>loading.remove(),500);1")
+        outcome = tools.act([{"type":"read","load_more":False,"ready":{"selector":"h1","text":"Old report",
+                              "absent_selector":"#loading","timeout_s":3}}])
+        self.assertTrue(outcome["ok"],outcome)
+        self.assertTrue(outcome["actions"][0]["destination_ready"])
+
     def test_selector_extraction_pages_without_losing_records_or_text(self) -> None:
         page = self.open("extraction.html")
         fields = [{"name": "reviews", "selector": "#reviews > div", "all": True, "max_items": 2}]
