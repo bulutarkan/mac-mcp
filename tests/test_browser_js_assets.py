@@ -16,6 +16,7 @@ ASSETS = ROOT / "mcp_server" / "browser_js"
 PLACEHOLDERS = {
     "__BOOTSTRAP__": "", "__SPEC__": "{}", "__QUIET_MS__": "50", "__OBS__": "null", "__ACTIONS__": "[]",
     "__RASTERIZER__": "h2c", "__STATE_KEY__": '"k"', "__MODE__": '"viewport"', "__ELEMENT_ID__": "null",
+    "__PREVIOUS_FRAME_DIGEST__": '""',
     "__MAX_CSS_HEIGHT__": "1", "__MAX_DATA_URL_CHARS__": "1", "__SCOPE__": '"interactive"', "__MAX_ELEMENTS__": "40",
     "__QUERY__": '""', "__ROLE__": '""', "__TEXT__": '""', "__ACTIONABLE_ONLY__": "false", "__COLLECT_LIMIT__": "80",
     "__WITHIN_BLOCK__": "", "__MAX_CANDIDATES__": "80", "__SPECS__": "[]", "__ALIASES__": "{}", "__BUDGET__": "4000",
@@ -81,6 +82,12 @@ class BrowserJsAssetTests(unittest.TestCase):
         self.assertIn('cid="__ITEM_SELECTOR__", sel="li"', scan)
         capture = agent._dom_capture_start_js("element", "__MODE__", state_key="k")
         self.assertIn('var mode="element", elementId="__MODE__";', capture)
+        self.assertIn('var priorDigest="";', capture)
+        capture = agent._dom_capture_start_js("viewport", "__PREVIOUS_FRAME_DIGEST__", state_key="__MODE__",
+                                              previous_digest="__ELEMENT_ID__")
+        self.assertIn('var mode="viewport", elementId="__PREVIOUS_FRAME_DIGEST__";', capture)
+        self.assertIn('var stateKey="__MODE__";', capture)
+        self.assertIn('var priorDigest="__ELEMENT_ID__";', capture)
 
     def test_the_helper_library_comes_from_its_asset(self) -> None:
         self.assertEqual((ASSETS / "agent_helpers.js").read_text(encoding="utf-8"), agent._bootstrap_functions_source())

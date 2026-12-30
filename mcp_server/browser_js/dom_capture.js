@@ -2,7 +2,8 @@
 var h2c=window.__RASTERIZER__;
 var stateKey=__STATE_KEY__;
 if(typeof h2c!=="function") return JSON.stringify({ok:false,error:"rasterizer_unavailable"});
-var mode=__MODE__, elementId=__ELEMENT_ID__, priorDigest=__PREVIOUS_FRAME_DIGEST__;
+var mode=__MODE__, elementId=__ELEMENT_ID__;
+var priorDigest=__PREVIOUS_FRAME_DIGEST__;
 var agent=window.__macMcpBrowserAgent;
 var target=document.documentElement;
 if(mode==="element"){
