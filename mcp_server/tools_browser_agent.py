@@ -392,7 +392,7 @@ def _send_json_js(
                         b,
                         js,
                         target,
-                        timeout_s=min(60, settings.max_wait_s),
+                        timeout_s=_content_bridge_timeout(min(60, settings.max_wait_s)),
                     )
                 break
             except HTTPException as exc:
@@ -413,7 +413,7 @@ def _send_json_js(
             b,
             js,
             target,
-            timeout_s=min(60, settings.max_wait_s),
+            timeout_s=_content_bridge_timeout(min(60, settings.max_wait_s)),
         )
     # These payloads are read by the server, which bounds what reaches the caller by the
     # perception budget; the raw browser_execute_js cap would cut an observe at ~30 elements.
@@ -926,6 +926,23 @@ _WARM_DOCUMENT_LIMIT = 256
 _TRANSPORT = threading.local()
 
 
+class _ContentDeadlineExpired(Exception):
+    """A guarded destination read exceeded its own transport deadline."""
+
+
+def _content_bridge_timeout(default: int) -> int:
+    deadline = getattr(_TRANSPORT, "content_deadline", None)
+    if deadline is None:
+        return default
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _ContentDeadlineExpired()
+    # AppleScript has a one-second integer timeout floor. Round down where
+    # possible; a final subsecond probe gets that minimum, never a 60s call.
+    return max(1, min(default, int(remaining)))
+
+
+
 def _top_level_function_names(source: str) -> List[str]:
     names: List[str] = []
     depth = 0
@@ -1035,7 +1052,7 @@ def _execute_js_for_target(browser: str, js: str, target: browser_tabs.TabTarget
         with _AGENT_API_LOCK:
             warm = key in _WARM_DOCUMENTS
         if warm:
-            out = _raw_execute_js_for_target(browser, light, target, timeout_s)
+            out = _raw_execute_js_for_target(browser, light, target, _content_bridge_timeout(timeout_s))
             if str(out or "").strip() != _AGENT_API_MISSING:
                 _note_transport(len(light.encode("utf-8")), len(str(out or "")), False)
                 return out
@@ -1043,7 +1060,7 @@ def _execute_js_for_target(browser: str, js: str, target: browser_tabs.TabTarget
             _note_transport(len(light.encode("utf-8")), len(str(out or "")), False)
             with _AGENT_API_LOCK:
                 _WARM_DOCUMENTS.pop(key, None)
-    out = _raw_execute_js_for_target(browser, js, target, timeout_s)
+    out = _raw_execute_js_for_target(browser, js, target, _content_bridge_timeout(timeout_s))
     _note_transport(len(js.encode("utf-8")), len(str(out or "")), light is not None)
     if light is not None:
         with _AGENT_API_LOCK:
@@ -3657,18 +3674,41 @@ def _run_content_ready(settings: Settings, browser: str, script: str, ready: Opt
     deadline = started + float(ready.get("timeout_s", 5))
     calls = 0
     guarded = _content_ready_js(ready, script)
-    while True:
-        cancellation_checkpoint()
-        out = _run_json_js(settings, browser, guarded, window_index, tab_index, tab_handle)
-        calls += 1
-        if not out.pop("_content_wait", False):
-            out.update(_js_calls=calls, destination_ready=True, readiness_ms=int((time.monotonic()-started)*1000))
-            return out
-        if out.get("reason") == "invalid_selector" or time.monotonic() >= deadline:
-            return {"ok":False,"error":"destination_content_not_ready","reason_code":"DESTINATION_CONTENT_NOT_READY",
-                    "reason":out.get("reason"),"destination_ready":False,"_js_calls":calls,
-                    "readiness_ms":int((time.monotonic()-started)*1000),"automatic_retry":False}
-        cancellable_sleep(min(0.2, max(0.0, deadline-time.monotonic())))
+    previous_deadline = getattr(_TRANSPORT, "content_deadline", None)
+    deadline = min(deadline, previous_deadline) if previous_deadline is not None else deadline
+    _TRANSPORT.content_deadline = deadline
+    pending_reason = "destination_deadline"
+    def not_ready(reason: str) -> Dict[str, Any]:
+        return {"ok":False,"error":"destination_content_not_ready","reason_code":"DESTINATION_CONTENT_NOT_READY",
+                "reason":reason,"destination_ready":False,"_js_calls":calls,
+                "readiness_ms":int((time.monotonic()-started)*1000),"automatic_retry":False}
+    try:
+        while True:
+            cancellation_checkpoint()
+            if time.monotonic() >= deadline:
+                return not_ready(pending_reason)
+            calls += 1
+            try:
+                out = _run_json_js(settings, browser, guarded, window_index, tab_index, tab_handle)
+            except _ContentDeadlineExpired:
+                return not_ready("destination_deadline")
+            except HTTPException as exc:
+                if exc.status_code != status.HTTP_408_REQUEST_TIMEOUT:
+                    raise
+                return not_ready("destination_transport_timeout")
+            if time.monotonic() >= deadline:
+                # A slow bridge may have returned a payload after the caller's
+                # budget. Never hand it out as a successful destination read.
+                return not_ready(str(out.get("reason") or "destination_deadline") if out.get("_content_wait") else "destination_deadline")
+            if not out.pop("_content_wait", False):
+                out.update(_js_calls=calls, destination_ready=True, readiness_ms=int((time.monotonic()-started)*1000))
+                return out
+            if out.get("reason") == "invalid_selector":
+                return not_ready("invalid_selector")
+            pending_reason = str(out.get("reason") or "destination_deadline")
+            cancellable_sleep(min(0.2, max(0.0, deadline-time.monotonic())))
+    finally:
+        _TRANSPORT.content_deadline = previous_deadline
 
 
 def _extract_action(

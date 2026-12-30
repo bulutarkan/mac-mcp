@@ -41,3 +41,27 @@ class SafeActivationTests(unittest.TestCase):
         for bad in ({},{"selector":""},{"selector":"h1","timeout_s":99},{"selector":"h1","text":{}},
                     {"selector":"h1","unexpected":"x"}):
             self.assertIsNotNone(agent._content_ready_problem(bad))
+
+    def test_slow_destination_transport_cannot_return_late_data(self):
+        from unittest.mock import patch
+        with patch.object(agent.time,"monotonic",side_effect=[10.0,10.0,12.0,12.0]), \
+             patch.object(agent,"_run_json_js",return_value={"ok":True,"text":"late data"}):
+            out=agent._run_content_ready(None,"Safari","1",{"selector":"h1","timeout_s":1},1,1,"tab")
+        self.assertFalse(out["ok"])
+        self.assertNotIn("text",out)
+        self.assertEqual("destination_deadline",out["reason"])
+        self.assertIsNone(getattr(agent._TRANSPORT,"content_deadline",None))
+
+    def test_bridge_budget_is_local_to_guard_and_bounds_helper_retry(self):
+        from unittest.mock import patch
+        agent._TRANSPORT.content_deadline=13.4
+        try:
+            with patch.object(agent.time,"monotonic",return_value=10.0):
+                self.assertEqual(agent._content_bridge_timeout(60),3)
+            with patch.object(agent.time,"monotonic",return_value=13.1):
+                self.assertEqual(agent._content_bridge_timeout(60),1)
+            with patch.object(agent.time,"monotonic",return_value=13.5):
+                with self.assertRaises(agent._ContentDeadlineExpired):agent._content_bridge_timeout(60)
+        finally:
+            agent._TRANSPORT.content_deadline=None
+        self.assertEqual(agent._content_bridge_timeout(60),60)
