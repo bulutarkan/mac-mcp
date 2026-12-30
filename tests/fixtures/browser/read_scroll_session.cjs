@@ -8,14 +8,26 @@ const code = fs.readFileSync(baseline ? 0 : path.join(__dirname, '../../../mcp_s
 function make() {
   const stats = {scans:0, visited:0, placeholders:0};
   const document = {body:{}};
-  const node = (name, height, view, top=0) => ({
-    name, scrollHeight:height, clientHeight:view, scrollLeft:21, scrollTop:top, isConnected:true,
-    ownerDocument:document, style:{overflowY:'auto'},
-    scrollTo(options) {
-      assert.equal(options.behavior, 'instant'); assert.equal(options.left, this.scrollLeft);
-      this.scrollTop = Math.max(0, Math.min(options.top, this.scrollHeight-this.clientHeight));
-    }
-  });
+  const node = (name, height, view, top=0) => {
+    const inline=new Map();let hasStyle=false;
+    const style={overflowY:'auto',
+      getPropertyValue:key=>inline.get(key)?.value||'',
+      getPropertyPriority:key=>inline.get(key)?.priority||'',
+      setProperty(key,value,priority=''){inline.set(key,{value,priority});hasStyle=true;},
+      removeProperty(key){const old=inline.get(key)?.value||'';inline.delete(key);return old;}
+    };
+    return {
+      name, scrollHeight:height, clientHeight:view, scrollLeft:21, scrollTop:top, isConnected:true,
+      ownerDocument:document, style,
+      hasAttribute:attr=>attr==='style'&&hasStyle,
+      getAttribute:attr=>attr==='style'&&hasStyle?[...inline].map(([k,v])=>k+': '+v.value+(v.priority?' !'+v.priority:'')).join('; '):null,
+      removeAttribute(attr){if(attr==='style'){inline.clear();hasStyle=false;}},
+      scrollTo(options) {
+        assert.equal(options.behavior, 'instant'); assert.equal(options.left, this.scrollLeft);
+        this.scrollTop = Math.max(0, Math.min(options.top, this.scrollHeight-this.clientHeight));
+      }
+    };
+  };
   const doc = document.scrollingElement = node('root', 800, 800);
   const box = node('report', 12000, 600, 87);
   const other = node('another', 2200, 300, 7);
@@ -38,7 +50,9 @@ function make() {
   let nextTimer=0, now=50;
   const world=vm.createContext({document, innerHeight:800, NodeFilter:{SHOW_ELEMENT:1},
     performance:{now:()=>now}, location:{href:'https://app.test/reports'},
-    getComputedStyle:el=>el.style, btoa:s=>Buffer.from(s,'binary').toString('base64'),
+    CSS:{supports:(name,value)=>name==='overflow-anchor'&&value==='none'},
+    getComputedStyle:el=>({overflowY:el.style.overflowY,getPropertyValue:key=>el.style.getPropertyValue(key)||(key==='overflow-anchor'?'auto':'')}),
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),
     setTimeout:fn=>{timers.set(++nextTimer,fn);return nextTimer;}, clearTimeout:id=>timers.delete(id)});
   const call=(phase, extra={}, id='a')=>{
     const input={id,phase,top:87,factor:1,...extra};
@@ -100,6 +114,46 @@ for(const change of ['takeover','detached','newDocument','route','nonScrollable'
   [...timers.values()][0]();
   assert.equal(call('restore').error,'read_scroll_stale');
   assert.equal(box.scrollTop,687);
+}
+{
+  const {call,box,other,stats}=make();
+  assert.equal(box.hasAttribute('style'),false);
+  call('start');call('check');assert.equal(box.style.getPropertyValue('overflow-anchor'),'');
+  call('step');assert.equal(box.style.getPropertyValue('overflow-anchor'),'none');
+  assert.equal(box.style.getPropertyPriority('overflow-anchor'),'important');
+  assert.equal(other.style.getPropertyValue('overflow-anchor'),'');
+  call('restore');assert.equal(box.scrollTop,87);assert.equal(box.hasAttribute('style'),false);
+  assert.equal(stats.scans,1);
+}
+{
+  const {call,box}=make();
+  box.style.setProperty('overflow-anchor','auto','important');
+  box.style.setProperty('color','red');
+  call('start');call('step');
+  box.style.setProperty('background','blue');  // unrelated page style edit while reading
+  call('restore');
+  assert.equal(box.style.getPropertyValue('overflow-anchor'),'auto');
+  assert.equal(box.style.getPropertyPriority('overflow-anchor'),'important');
+  assert.equal(box.style.getPropertyValue('color'),'red');
+  assert.equal(box.style.getPropertyValue('background'),'blue');
+}
+for(const exit of ['route','takeover','expired','ownerStyle','unsupported']){
+  const {call,box,world,timers,other}=make();
+  if(exit==='unsupported')world.CSS.supports=()=>false;
+  call('start');call('step');
+  if(exit==='route')world.location.href+='?changed';
+  if(exit==='takeover')box.scrollTop=333;
+  if(exit==='expired')[...timers.values()][0]();
+  if(exit==='ownerStyle')box.style.setProperty('overflow-anchor','auto','');
+  const top=box.scrollTop;
+  const result=call('restore');
+  if(exit==='route'||exit==='takeover'||exit==='expired'){
+    assert.equal(result.ok,false);assert.equal(box.scrollTop,top);
+  }else{
+    assert.equal(result.ok,true);assert.equal(box.scrollTop,87);
+  }
+  assert.equal(box.style.getPropertyValue('overflow-anchor'),exit==='ownerStyle'?'auto':'');
+  assert.equal(other.style.getPropertyValue('overflow-anchor'),'');
 }
 {
   const script=fs.readFileSync(path.join(__dirname,'../../../mcp_server/browser_js/read_text.js'),'utf8');

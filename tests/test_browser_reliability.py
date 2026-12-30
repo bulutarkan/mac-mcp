@@ -28,6 +28,49 @@ class SafeActivationTests(unittest.TestCase):
               {"element_id":"right", "text":"Platform (Platform / cihaz)", "actionable":True}]
         self.assertEqual(agent._own_name_priority(rows,"Platform",None),[rows[1]])
 
+    def labelled(self, name, control_id, tag, role):
+        label_id = control_id + "-label"
+        label = {"element_id": label_id, "tag": "label", "text": name, "confidence": 0.85, "actionable": True,
+                 "associated_control": {"element_id": control_id, "tag": tag, "role": role}}
+        control = {"element_id": control_id, "tag": tag, "role": role, "text": "", "confidence": 1.0,
+                   "actionable": True, "associated_label": {"element_id": label_id, "text": name}}
+        return control, label
+
+    def test_strong_own_name_preserves_native_label_control_ranking(self):
+        for name, tag, role, kind in (("Size", "select", "combobox", "select"), ("Guests", "input", "slider", "drag")):
+            with self.subTest(kind=kind):
+                control, label = self.labelled(name, "control", tag, role)
+                rows = agent._own_name_priority([control, label], name, None)
+                self.assertEqual([control], rows)
+                self.assertEqual([], agent._exact_target_collision({"type": kind}, name, None, rows))
+                # If a hard role filter returned the label alone, no control is inferred.
+                self.assertEqual([label], agent._own_name_priority([label], name, None))
+
+    def test_duplicate_controls_with_the_same_explicit_label_are_not_one_target(self):
+        a, al = self.labelled("Guests", "one", "input", "slider")
+        b, bl = self.labelled("Guests", "two", "input", "slider")
+        matches = agent._own_name_priority([a, b, al, bl], "Guests", None)
+        self.assertEqual([a, b], matches)
+        collision = agent._exact_target_collision({"type": "drag"}, "Guests", None, matches)
+        self.assertEqual({"one", "two"}, {row["element_id"] for row in collision})
+
+    def test_nonreciprocal_or_ambiguous_label_is_not_silently_remapped(self):
+        control, label = self.labelled("Size", "control", "select", "combobox")
+        for bad in (
+            {**control, "associated_label": None, "association_text": "Size"},
+            {**control, "associated_label": {"element_id": "different", "text": "Size"}},
+            {**control, "association_ambiguous": True},
+            {**control, "tag": "div"},
+        ):
+            with self.subTest(bad=bad):
+                rows = agent._own_name_priority([bad, label], "Size", None)
+                self.assertIn(label, rows)
+        # Free-form surrounding text is not an explicit HTML label.
+        fake = {"element_id": "context", "tag": "input", "role": "textbox", "association_text": "Size",
+                "context": "Size", "actionable": True, "confidence": 1.0}
+        real = {"element_id": "own", "tag": "button", "text": "Size", "actionable": True, "confidence": 0.9}
+        self.assertEqual([real], agent._own_name_priority([fake, real], "Size", None))
+
     def test_only_verified_prior_option_can_authorize_popup_escape(self):
         prev={"ok":True,"type":"click","verification":"state_changed","resolved_target":{"role":"option","element_id":"opt"}}
         failed={"ok":False,"error":"element_not_ready","reason_code":"ELEMENT_OCCLUDED"}

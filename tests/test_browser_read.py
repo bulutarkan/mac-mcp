@@ -162,6 +162,34 @@ class ReadActionTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertGreater(result["loaded"]["still_loading"], 0, "the reader is told some content was still loading")
 
+    def test_bottom_settle_leaves_time_for_scroll_event_and_lazy_timer(self):
+        for hidden, after_growth, minimum in ((False, False, 0.35), (False, True, 0.60), (True, False, 1.10)):
+            with self.subTest(hidden=hidden, after_growth=after_growth):
+                steps = [(2000, False), (3000 if after_growth else 2000, True),
+                         (3000 if after_growth else 2000, True), (3000 if after_growth else 2000, True)]
+                calls, waits = [], []
+                def scroll(phase, **kwargs):
+                    calls.append(phase)
+                    h, end = steps[min(calls.count("step"), len(steps)-1)]
+                    return {"ok": True, "height": h, "at_end": end, "document_hidden": hidden}
+                with patch.object(agent, "cancellable_sleep", side_effect=waits.append):
+                    result = agent._load_read_screens(scroll, {"height": 2000, "at_end": False}, False,
+                                                      agent.time.perf_counter(), 12)
+                self.assertEqual("end_of_page", result["stopped"])
+                self.assertGreaterEqual(max(waits), minimum)
+                self.assertEqual(3 if after_growth else 2, result["steps"])
+
+    def test_bottom_confirmation_is_reset_when_growth_moves_it_away(self):
+        steps = iter([(2000, True), (2300, False), (2300, True), (2300, True)])
+        def scroll(_phase, **kwargs):
+            height, end = next(steps)
+            return {"ok": True, "height": height, "at_end": end}
+        with patch.object(agent, "cancellable_sleep"):
+            result = agent._load_read_screens(scroll, {"height": 2000, "at_end": False}, False,
+                                              agent.time.perf_counter(), 12)
+        self.assertEqual(4, result["steps"])
+        self.assertEqual(2300, result["height"])
+
     def test_max_chars_is_bounded(self):
         _, state = self.read({"type": "read", "max_chars": 10_000_000, "load_more": False})
         self.assertEqual(agent._READ_MAX_CHARS, state["reads"][0]["max_chars"])

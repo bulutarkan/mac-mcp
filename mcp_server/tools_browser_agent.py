@@ -4149,6 +4149,11 @@ _READ_DEFAULT_CHARS = 40_000
 _READ_MAX_CHARS = 100_000
 _READ_PLACEHOLDER_WAIT_S = 4.0
 _READ_STUCK_PLACEHOLDER_WAIT_S = 0.5
+# A scroll event is asynchronous. Let its lazy handler's timer run before a
+# second bottom measurement, especially in a background-throttled document.
+_READ_END_SETTLE_S = 0.35
+_READ_GROWING_END_SETTLE_S = 0.60
+_READ_HIDDEN_END_SETTLE_S = 1.10
 
 
 def _read_scroll_js(options: Dict[str, Any]) -> str:
@@ -4212,11 +4217,19 @@ def _load_read_screens(scroll: Callable[..., Dict[str, Any]], first: Dict[str, A
             stuck, patience_s = 0, _READ_PLACEHOLDER_WAIT_S
         quiet = 0 if grew or (still_loading and still_loading != stuck) else quiet + 1
         if step.get("at_end"):
-            # At the bottom: wait for a loader; done once the page stops growing.
+            # Require two consecutive bottom measurements after the last
+            # growth, separated by a real opportunity for the scroll event and
+            # its timer to run. Hidden tabs commonly throttle timers to a second.
             settled = 0 if grew else settled + 1
             if settled >= 2:
                 break
-            cancellable_sleep(0.4 if ever_grew else 0.2)
+            delay = (_READ_HIDDEN_END_SETTLE_S if step.get("document_hidden") else
+                     _READ_GROWING_END_SETTLE_S if ever_grew else _READ_END_SETTLE_S)
+            remaining = max(0.0, timeout_s - (time.perf_counter() - started))
+            cancellable_sleep(min(delay, remaining))
+        else:
+            # A growing page may have moved the bottom away between steps.
+            settled = 0
     return {"steps": steps, "height": height, "stopped": stopped, "waits": waited,
             "still_loading": still_loading, "duration_ms": int((time.perf_counter() - started) * 1000)}
 
@@ -5060,11 +5073,26 @@ def _action_intent_hint(action: Dict[str, Any]) -> str:
     return redact_sensitive_text(hint)[:_INTENT_HINT_LIMIT].strip()
 
 
+_NATIVE_LABELLED_CONTROLS = frozenset({"input", "select", "textarea", "button"})
+
+
+def _explicit_control_label(candidate: Dict[str, Any]) -> Dict[str, Any]:
+    """A unique, actual HTML label, not the surrounding section's text."""
+    if candidate.get("tag") not in _NATIVE_LABELLED_CONTROLS or candidate.get("association_ambiguous"):
+        return {}
+    label = candidate.get("associated_label")
+    return label if isinstance(label, dict) and label.get("element_id") else {}
+
+
+def _own_control_names(candidate: Dict[str, Any]) -> Tuple[Any, ...]:
+    return (*(candidate.get(key) for key in ("text", "aria_label", "placeholder", "name", "title")),
+            _explicit_control_label(candidate).get("text"))
+
+
 def _exact_control_name(candidate: Dict[str, Any], label: str) -> bool:
-    """Match an actual control's own name, never aggregated ancestor context."""
+    """Match a control's own name or explicit label, never its ancestor context."""
     wanted = _normalize_text(label)
-    return bool(wanted and any(_normalize_text(candidate.get(key)) == wanted
-                               for key in ("text", "aria_label", "placeholder", "name", "title")))
+    return bool(wanted and any(_normalize_text(name) == wanted for name in _own_control_names(candidate)))
 
 
 def _unique_button_activation_rescue(action: Dict[str, Any], query: str, role: Optional[str],
@@ -5089,20 +5117,36 @@ def _unique_button_activation_rescue(action: Dict[str, Any], query: str, role: O
 
 
 def _own_name_priority(matches: List[Dict[str, Any]], query: str, text: Optional[str]) -> List[Dict[str, Any]]:
-    """Context may identify an item, but cannot outrank a control's own strong name."""
+    """Prefer strong own names, counting a verified label/control pair only once."""
     label = str(text or query or "")
+    # The finder has already ranked a labelled input above its label. Do not undo
+    # that by boosting the label text alone. Collapse only a reciprocal, unique
+    # pair within these same scoped candidates; an explicit role or selector that
+    # yields only the label, an ambiguous association, or an unrelated control
+    # must not cause a guessed remapping.
+    eligible = {row.get("element_id"): row for row in matches
+                if row.get("actionable") and row.get("element_id") and row.get("modal_scope") != "outside"}
+    redundant = set()
+    for label_id, row in eligible.items():
+        if row.get("tag") != "label" or row.get("association_ambiguous"):
+            continue
+        association = row.get("associated_control")
+        control = eligible.get(association.get("element_id")) if isinstance(association, dict) else None
+        if control and _explicit_control_label(control).get("element_id") == label_id:
+            redundant.add(label_id)
+    candidates = [row for row in matches if row.get("element_id") not in redundant]
     def level(row: Dict[str, Any]) -> int:
-        return max((_match_level(row.get(key), label) for key in ("text", "aria_label", "placeholder", "name", "title")), default=0)
-    actionable = [row for row in matches if row.get("actionable")]
+        return max((_match_level(name, label) for name in _own_control_names(row)), default=0)
+    actionable = [row for row in candidates if row.get("actionable")]
     strongest = max((level(row) for row in actionable), default=0)
     if strongest < 4:
-        return matches
+        return candidates
     return [row for row in actionable if level(row) == strongest]
 
 
 def _exact_target_collision(action: Dict[str, Any], query: str, text: Optional[str],
                             matches: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    if action.get("type") not in {"click", "double_click", "type", "type_text", "paste", "select"}:
+    if action.get("type") not in {"click", "double_click", "type", "type_text", "paste", "select", "drag"}:
         return []
     label = str(text or query or "")
     rows = [row for row in matches if row.get("actionable") and _exact_control_name(row, label)]

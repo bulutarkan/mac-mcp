@@ -7,7 +7,20 @@ var finished=Symbol.for('mac-mcp.read.finished.v1'), scans=0, visited=0;
 function markFinished(){document[finished]={id:opts.id,href:location.href};}
 function fail(error){return __mcpB64({ok:false,error:error});}
 function release(){
-  if(document[key]===state){clearTimeout(state.timer);delete document[key];}
+  if(document[key]===state){
+    clearTimeout(state.timer);
+    // Restore only our own temporary property, not independent page/style edits.
+    // Expiry and interruption release this too, but never restore scrollTop.
+    var a=state.anchor, style=state.box.style;
+    try{
+      if(a && style.getPropertyValue('overflow-anchor')==='none' &&
+          style.getPropertyPriority('overflow-anchor')==='important'){
+        if(a.value)style.setProperty('overflow-anchor',a.value,a.priority);
+        else style.removeProperty('overflow-anchor');
+        if(!a.hadStyle && !String(state.box.getAttribute('style')||'').trim())state.box.removeAttribute('style');
+      }
+    }finally{delete document[key];}
+  }
 }
 function intact(s){
   return s.href===location.href && s.box.isConnected && s.box.ownerDocument===document &&
@@ -57,6 +70,17 @@ if(opts.phase==='restore'){
   }finally{release();}
 }
 if(opts.phase==='step'){
+  // Chrome scroll anchoring may change scrollTop on its own when lazy content
+  // is inserted above the viewport. Keep the exact takeover guard: prevent that
+  // automatic motion only while this read owns this target, without changing
+  // its layout or mistaking real user scrolling for a load.
+  if(!state.anchor && typeof CSS!=='undefined' && typeof CSS.supports==='function' && CSS.supports('overflow-anchor','none') &&
+      getComputedStyle(target).getPropertyValue('overflow-anchor')!=='none'){
+    var style=target.style;
+    state.anchor={value:style.getPropertyValue('overflow-anchor'),
+                  priority:style.getPropertyPriority('overflow-anchor'),hadStyle:target.hasAttribute('style')};
+    style.setProperty('overflow-anchor','none','important');
+  }
   move(target.scrollTop+Math.round(view*opts.factor));
   state.last=target.scrollTop;
   state.moved=state.moved || Math.abs(state.last-state.origin)>0.01;
@@ -75,5 +99,5 @@ var top=target.scrollTop,height=target.scrollHeight,end=top+view>=height-2;
 var released=end&&!anywhere&&(opts.settled===true || (opts.check_height!=null && height<=opts.check_height));
 if(released){markFinished();release();}
 return __mcpB64({ok:true,top:top,height:height,view:view,at_end:end,busy:onScreen,busy_total:anywhere,released:released,
-  panel_searches:scans,candidates_examined:visited,target_kind:state.root?'document':'panel'});
+  document_hidden:document.visibilityState==='hidden',panel_searches:scans,candidates_examined:visited,target_kind:state.root?'document':'panel'});
 })()
