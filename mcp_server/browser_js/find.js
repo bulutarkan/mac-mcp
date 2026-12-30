@@ -54,5 +54,5 @@ for(var ci=0;ci<els.length;ci++){
   if(nested.length)out[ci].nested_match_ids=nested;
 }
 var obs='bobs_'+s.pageToken+'_'+Date.now().toString(36);s.observations[obs]=s.mutationRevision;
-return __mcpB64({ok:true,observation_id:obs,dom_revision:s.mutationRevision,url:location.href,title:document.title,modal_scope:modal?{active:true,element_id:__mcpId(modal,s),role:__mcpRole(modal),text:__mcpText(modal).slice(0,120)}:{active:false},within:withinInfo,elements:out});
+return __mcpB64({ok:true,observation_id:obs,dom_revision:s.mutationRevision,url:location.href,title:document.title,candidate_scan_incomplete:i<all.length||out.length>=__MAX_CANDIDATES__,modal_scope:modal?{active:true,element_id:__mcpId(modal,s),role:__mcpRole(modal),text:__mcpText(modal).slice(0,120)}:{active:false},within:withinInfo,elements:out});
 })()

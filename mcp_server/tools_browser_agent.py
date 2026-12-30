@@ -1925,6 +1925,8 @@ def _browser_find_impl(
         "actionable_only": actionable_only,
         "candidate_limit": candidate_limit,
         "payload_limited": payload_limited,
+        "candidate_scan_incomplete": bool(payload.get("candidate_scan_incomplete")),
+        "matches_truncated": len(scored) > max_results,
         "wait": {
             "requested": bool(wait_timeout_s > 0),
             "matched": bool((wait_meta or {}).get("matched")) if wait_meta is not None else None,
@@ -4837,6 +4839,46 @@ def _action_intent_hint(action: Dict[str, Any]) -> str:
     return redact_sensitive_text(hint)[:_INTENT_HINT_LIMIT].strip()
 
 
+def _exact_control_name(candidate: Dict[str, Any], label: str) -> bool:
+    """Match an actual control's own name, never aggregated ancestor context."""
+    wanted = _normalize_text(label)
+    return bool(wanted and any(_normalize_text(candidate.get(key)) == wanted
+                               for key in ("text", "aria_label", "placeholder", "name", "title")))
+
+
+def _unique_button_activation_rescue(action: Dict[str, Any], query: str, role: Optional[str],
+                                     text: Optional[str], found: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    # Native HTML buttons can expose a more specific ARIA combobox role. This
+    # is not permission to ignore arbitrary role mismatches or click containers.
+    if (action.get("type") != "click" or _normalize_text(role) != "button" or not (query or text)
+            or found.get("payload_limited") or found.get("candidate_scan_incomplete")
+            or found.get("matches_truncated")
+            or decision_engine.is_risky_label(query, text)):
+        return None
+    rows = [row for row in found.get("matches", []) if isinstance(row, dict) and row.get("actionable")
+            and _exact_control_name(row, text or query)]
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    if (row.get("tag"), row.get("role")) != ("button", "combobox") or row.get("modal_scope") == "outside":
+        return None
+    if decision_engine.is_risky_label(row.get("text"), row.get("aria_label"), row.get("title"), row.get("name")):
+        return None
+    return {**row, "role_match": "native_button_with_combobox_role", "requested_role": "button"}
+
+
+def _exact_target_collision(action: Dict[str, Any], query: str, text: Optional[str],
+                            matches: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if action.get("type") not in {"click", "double_click", "type", "type_text", "paste", "select"}:
+        return []
+    label = str(text or query or "")
+    rows = [row for row in matches if row.get("actionable") and _exact_control_name(row, label)]
+    if len({row.get("element_id") for row in rows}) > 1:
+        return [{key: row.get(key) for key in ("element_id", "role", "tag", "text", "aria_label", "placeholder")}
+                for row in rows[:6]]
+    return []
+
+
 def _decide_browser_target(
     action: Dict[str, Any],
     query: str,
@@ -4898,7 +4940,7 @@ _NON_MUTATING_ACT_TYPES = {"wait", "extract", "read", "network", "pdf"}
 # was refused before anything was sent. With every earlier step verified, the outcome of the
 # call is known (outcome_unknown=false), so a delegated agent is not locked out by it.
 _KNOWN_FAILURE_ERRORS = frozenset({
-    "target_not_found", "within_anchor_ambiguous", "within_anchor_not_found", "option_not_found",
+    "target_not_found", "target_ambiguous", "within_anchor_ambiguous", "within_anchor_not_found", "option_not_found",
     "element_not_ready", "stale_observation", "field_not_found", "invalid_input_mode",
     "trusted_input_not_supported_for_action", "post_field_not_found", "post_field_ambiguous",
     "post_field_outside_item", "post_submit_not_found", "post_submit_ambiguous", "chrome_debugger_blocked",
@@ -5736,8 +5778,12 @@ def _browser_act_locked(
                 if not str(loose.get("query") or "").strip():
                     loose["query"] = str(match_text or "")
                 if (role or match_text) and str(loose.get("query") or "").strip():
-                    loose["max_results"] = 5
+                    loose["max_results"] = 10
                     relaxed = browser_find(settings, browser, **loose)
+                    rescue = _unique_button_activation_rescue(action, query, role, match_text, relaxed)
+                    if rescue is not None:
+                        internal_js_calls += 1
+                        return {**action, "element_id": rescue.get("element_id")}, rescue
                     internal_js_calls += 1
                     near = [
                         {k: item.get(k) for k in ("element_id", "role", "tag", "text", "confidence") if item.get(k) is not None}
@@ -5758,6 +5804,11 @@ def _browser_act_locked(
             # locality ties go to the general look-alike tie-breaker.
             nearest = (best.get("within_up"), best.get("within_down"))
             matches = [item for item in matches if (item.get("within_up"), item.get("within_down")) == nearest] or [best]
+        collision = _exact_target_collision(action, query, match_text, matches)
+        if collision:
+            return dict(action), {"ok": False, "error": "target_ambiguous", "reason_code": "EXACT_TARGET_COLLISION",
+                                  "matches": collision, "automatic_retry": False,
+                                  "hint": "Use the exact placeholder, a unique within anchor, or one element_id; no input was sent."}
         chosen = _decide_browser_target(action, query, role, match_text, matches)
         resolved = dict(action)
         resolved["element_id"] = chosen.get("element_id")
@@ -6577,7 +6628,7 @@ def _browser_act_locked(
                     if resolved_target:
                         action_result["resolved_target"] = {
                             k: resolved_target.get(k)
-                            for k in ("element_id", "text", "role", "tag", "confidence", "within_up")
+                            for k in ("element_id", "text", "role", "tag", "confidence", "within_up", "role_match", "requested_role")
                         }
                         if resolved_target.get("decision"):
                             action_result["resolved_target"]["decision"] = resolved_target["decision"]
@@ -6669,7 +6720,7 @@ def _browser_act_locked(
                     if resolved_target:
                         select_result["resolved_target"] = {
                             k: resolved_target.get(k)
-                            for k in ("element_id", "text", "role", "tag", "confidence", "within_up")
+                            for k in ("element_id", "text", "role", "tag", "confidence", "within_up", "role_match", "requested_role")
                         }
                         if resolved_target.get("decision"):
                             select_result["resolved_target"]["decision"] = resolved_target["decision"]
@@ -6765,7 +6816,7 @@ def _browser_act_locked(
                         if resolved_target:
                             key_result["resolved_target"] = {
                                 k: resolved_target.get(k)
-                                for k in ("element_id", "text", "role", "tag", "confidence", "within_up")
+                                for k in ("element_id", "text", "role", "tag", "confidence", "within_up", "role_match", "requested_role")
                             }
                         results.append(key_result)
                         if not key_result.get("ok"):
