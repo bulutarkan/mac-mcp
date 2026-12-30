@@ -3604,7 +3604,7 @@
                           "type": "integer"
                         },
                         "offset": {
-                          "description": "read: next_offset",
+                          "description": "read: legacy next_offset",
                           "minimum": 0,
                           "type": "integer"
                         },
@@ -3612,8 +3612,42 @@
                           "description": "read: false = no scroll",
                           "type": "boolean"
                         },
+                        "ready": {
+                          "description": "read/extract: wait for destination content before returning data; no network-idle wait.",
+                          "properties": {
+                            "selector": {
+                              "description": "CSS selector of destination content",
+                              "type": "string"
+                            },
+                            "text": {
+                              "description": "Expected visible text in that content",
+                              "type": "string"
+                            },
+                            "url_contains": {
+                              "description": "Expected URL substring",
+                              "type": "string"
+                            },
+                            "reject_text": {
+                              "description": "Stale text that must be absent in that content",
+                              "type": "string"
+                            },
+                            "absent_selector": {
+                              "description": "Visible loading indicator that must disappear",
+                              "type": "string"
+                            },
+                            "timeout_s": {
+                              "maximum": 15,
+                              "minimum": 0.1,
+                              "type": "number"
+                            }
+                          },
+                          "required": [
+                            "selector"
+                          ],
+                          "type": "object"
+                        },
                         "cursor": {
-                          "description": "scan: next_cursor from the previous result; same tab, selector and key_field.",
+                          "description": "read/scan: next_cursor; same tab and options.",
                           "type": "string"
                         },
                         "item_selector": {

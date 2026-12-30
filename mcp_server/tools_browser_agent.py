@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from fastapi import HTTPException, status
 from mcp.server.fastmcp.utilities.types import Image
 
+from . import read_pagination
 from .security import Settings, truncate
 from .computer_use_perf import record_computer_use_sample
 from . import decision_engine
@@ -4226,9 +4227,15 @@ def _read_action(
 ) -> Dict[str, Any]:
     """The whole page's readable text in one call: first move through the page so content
     that loads on scroll is there (load_more, a few seconds at most), then read it once.
-    A longer page comes in parts: pass next_offset back as offset."""
+    A longer read returns next_cursor. A bare offset is legacy, unverified pagination."""
     max_chars = max(1_000, min(int(action.get("max_chars") or _READ_DEFAULT_CHARS), _READ_MAX_CHARS))
-    offset = max(0, int(action.get("offset") or 0))
+    cursor = action.get("cursor")
+    if cursor is not None:
+        offset = read_pagination.cursor_offset(cursor)
+        if offset is None or ("offset" in action and action["offset"] != offset):
+            return {**read_pagination.stale(), "_js_calls": 0}
+    else:
+        offset = max(0, int(action.get("offset") or 0))
     timeout_s = max(0.5, min(float(action.get("timeout_s", 12)), 30.0))
     js_calls = 0
     loaded: Optional[Dict[str, Any]] = None
@@ -4296,6 +4303,23 @@ def _read_action(
                              ready, window_index, tab_index, tab_handle)
     js_calls += int(out.pop("_js_calls",1))
     out.setdefault("type", "read")
+    version = out.pop("_read_version", None)
+    document = out.pop("_read_document", None)
+    if out.get("ok"):
+        def at(position: int) -> Optional[str]:
+            return read_pagination.make_cursor(
+                _norm_browser(browser), tab_handle, current_frame_scope(), out.get("url"),
+                document, version, action, position,
+            )
+
+        if cursor is not None and (out.get("offset") != offset or not read_pagination.matches(cursor, at(offset))):
+            return {**read_pagination.stale(), "_js_calls": js_calls}
+        if offset:
+            out["continuation_verified"] = cursor is not None
+        if out.get("next_offset") is not None:
+            next_cursor = at(out["next_offset"])
+            if next_cursor is not None:
+                out["next_cursor"] = next_cursor
     if loaded is not None:
         out["loaded"] = loaded
     out["_js_calls"] = js_calls
@@ -6541,6 +6565,7 @@ def _browser_act_locked(
     # The batch reached another page; read_since_move: its text was already returned after that.
     moved_page = False
     read_since_move = False
+    cursor_read_failed = False
     page_settled = False  # the step just before this one waited until the page was ready
     # A click or key is opening a page that is not there yet: nothing else may run on the page it is leaving.
     leaving_from: Optional[Dict[str, Any]] = None
@@ -6934,6 +6959,7 @@ def _browser_act_locked(
                     results.append(read_result)
                     current_observation_id = None
                     if not read_result.get("ok"):
+                        cursor_read_failed = action.get("cursor") is not None
                         break
                     read_since_move = True
                 elif typ == "extract":
@@ -7205,6 +7231,10 @@ def _browser_act_locked(
         )
         response["state_error"] = tab_lost["error"]
         return response
+    # A rejected read cursor must not expose the changed document via optional
+    # compact/full post-state either (including an unmet destination guard).
+    if cursor_read_failed:
+        return response
     if response.get("human_priority"):
         # The person has the tab now: run nothing more in it, not even a read.
         return response
@@ -7364,6 +7394,13 @@ def browser_act(settings: Settings, browser: str, actions: List[Dict[str, Any]],
                 frame: Optional[str] = None) -> Dict[str, Any]:
     """Batched actions; frame='<url part>' acts inside that child frame with its element ids (Chrome's
     companion, Safari's Accessibility tree)."""
+    # Safari's AX frame transport cannot produce a DOM read cursor. Reject the
+    # incompatible batch before actions or an AX state snapshot can run.
+    if frame and _norm_browser(browser) == "Safari":
+        from .browser_schemas import action_type
+        if any(isinstance(a, dict) and a.get("cursor") is not None and action_type(a) == "read" for a in actions):
+            error = read_pagination.stale()
+            return {**error, "actions": [error], "completed_action_count": 0, "mutation_dispatched": False}
     safari = _safari_frame_call(
         browser, frame, tab_handle, window_index, tab_index, mutation=True,
         call=lambda target, selector: safari_frames.act(target.url, selector, actions, observation_id, return_state))

@@ -199,7 +199,7 @@ MCP_AGENT_INSTRUCTIONS = (
     "Posting a comment or reply is one action, {type:'post', text, within?}: it finds (or opens) the "
     "comment box, types, submits and confirms the text is on the page; posted=null means check "
     "before posting again. To read a page (article, docs, thread, "
-    "reviews), one browser_do {url, actions:[{type:'read'}]} returns all its text, content that loads on scroll included; longer pages continue with offset=next_offset. Do not page through it with extract or observe. To move the page and work there, browser_act "
+    "reviews), one browser_do {url, actions:[{type:'read'}]} returns all its text, content that loads on scroll included; on longer pages continue on the same tab with cursor=next_cursor. Do not page through it with extract or observe. To move the page and work there, browser_act "
     "{type:'scroll', dy:<px>} (or a target to bring into view) leaves it scrolled. For a repeating list's items "
     "one by one, browser_act {type:'scan'} with item_selector collects them. "
     "Prefer the smallest number of tool calls and smallest bounded context that safely completes and verifies the task."
@@ -272,7 +272,7 @@ BROWSER_ACT_DESCRIPTION = (
     "the new tab_handle without activating it, or ambiguous_new_tabs / NO_NEW_TAB. "
     "Read/extract may use ready={selector, text?, url_contains?, reject_text?, absent_selector?, timeout_s?}: no data is returned unless the destination content matches. "
     "Reading a page: {type:'read'} returns all the text the page shows in one action (content that loads on scroll "
-    "included; offset=next_offset continues a longer page, load_more:false reads it as it is). It scrolls to load and "
+    "included; cursor=next_cursor continues a longer page on the same tab, load_more:false reads it as it is). It scrolls to load and "
     "then the page is put back where it was. {type:'network'} lists the tab's recent requests (method, URL with "
     "secrets redacted, status, timing; max_items, url_contains, cursor=next_since). {type:'pdf'} saves the tab as a PDF "
     "artifact in the background (path, artifact_id). A stale element_id is found again by what observe saw it as; "
@@ -2587,7 +2587,7 @@ def create_app():
             if item.get("type") == "read" and item.get("ok") is not False:
                 reads.append({key: item[key] for key in (
                     "url", "title", "text", "offset", "returned_chars", "total_chars", "next_offset", "complete", "headings",
-                    "links", "loaded", "coverage") if key in item})
+                    "links", "loaded", "coverage", "next_cursor", "continuation_verified") if key in item})
                 final_url = item.get("url") or final_url
                 final_title = item.get("title") or final_title
             if item.get("type") == "scan" and item.get("ok") is not False:
@@ -2621,7 +2621,7 @@ def create_app():
             if item.get("ok") is False or item.get("matched") is False:
                 errors.append({k: item.get(k) for k in (
                     "type", "error", "reason_code", "for", "timed_out", "navigation_pending", "selector", "query", "message",
-                    "near_matches") if item.get(k) is not None})
+                    "near_matches", "restart_offset") if item.get(k) is not None})
         progress = result.get("progress") if isinstance(result.get("progress"), dict) else {}
         compact: Dict[str, Any] = {
             "ok": bool(result.get("ok")),
@@ -2816,7 +2816,7 @@ def create_app():
             "reads without max_chars share 40,000 characters. url is the page last read, final_url the one the tab is on if "
             "that is another; data joined from several pages has data_sources (page -> fields) and earlier_data (replaced values). "
             "Name a link by its words, {type:'click', query:'About'}; no look at the page first. To read a whole page use actions=[{type:'read'}]: all of its text in one call (content that "
-            "loads on scroll included), under read with total_chars; continue a longer page with offset=next_offset. "
+            "loads on scroll included), under read with total_chars; continue on the same tab with cursor=next_cursor; on stale_read_continuation discard prior chunks and restart. "
             "For research use extract=['price','cancellation','parking','rating'] for compact semantic reads. "
             "Read also lists links (label -> address) you can click next by their text. "
             "For interactive, multi-step work on a page use browser_observe -> batched browser_act -> verify instead. "
