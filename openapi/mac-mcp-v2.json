@@ -3432,34 +3432,30 @@
                           "type": "string"
                         },
                         "element_id": {
-                          "description": "From observe/find; or use query/role/selector",
                           "type": "string"
                         },
                         "query": {
-                          "description": "Target words, e.g. 'Continue'",
                           "type": "string"
                         },
                         "role": {
-                          "description": "ARIA role, e.g. button, link, textbox, combobox.",
                           "type": "string"
                         },
                         "text_match": {
-                          "description": "Visible text the target contains.",
                           "type": "string"
                         },
                         "within": {
-                          "description": "Unique phrase of one item",
+                          "description": "Unique item phrase",
                           "type": "string"
                         },
                         "within_element_id": {
                           "type": "string"
                         },
                         "intent": {
-                          "description": "Only breaks ties.",
+                          "description": "Tie-breaker only",
                           "type": "string"
                         },
                         "text": {
-                          "description": "type/type_text/paste/post: text. wait for=text: the text.",
+                          "description": "type/type_text/paste/post or wait for=text",
                           "type": "string"
                         },
                         "clear": {
@@ -3467,23 +3463,22 @@
                           "type": "boolean"
                         },
                         "handoff_id": {
-                          "description": "context_handoff id instead of text.",
+                          "description": "context_handoff ID instead of text",
                           "type": "string"
                         },
                         "option": {
-                          "description": "select: option label or value.",
+                          "description": "select label/value",
                           "type": "string"
                         },
                         "option_selector": {
-                          "description": "autocomplete_many: options; values: label list",
+                          "description": "autocomplete_many options CSS",
                           "type": "string"
                         },
                         "selected_selector": {
-                          "description": "autocomplete_many chips",
+                          "description": "Selected chip CSS",
                           "type": "string"
                         },
                         "key": {
-                          "description": "key/keyboard/shortcut: Enter, Escape, Tab, ArrowDown or one character.",
                           "type": "string"
                         },
                         "modifiers": {
@@ -3501,29 +3496,26 @@
                           "type": "string"
                         },
                         "x": {
-                          "description": "Canvas: viewport px, with y.",
                           "type": "number"
                         },
                         "dx": {
                           "type": "number"
                         },
                         "dy": {
-                          "description": "scroll: px down, negative up",
+                          "description": "Scroll px; negative up",
                           "type": "number"
                         },
                         "y": {
                           "type": "number"
                         },
                         "for": {
-                          "description": "wait: selector (default), text, element_removed, url_change, network_idle, dom_stable, new_tab. Omit it (and any target) to pause for wait_s.",
+                          "description": "wait: selector(default), text, element_removed, url_change, network_idle, dom_stable, new_tab; no target: pause wait_s.",
                           "type": "string"
                         },
                         "url_contains": {
-                          "description": "wait for=new_tab: URL filter.",
                           "type": "string"
                         },
                         "selector": {
-                          "description": "CSS",
                           "type": "string"
                         },
                         "timeout_s": {
@@ -3568,7 +3560,7 @@
                                 "type": "string"
                               },
                               "attr": {
-                                "description": "text (default) or attribute name",
+                                "description": "text(default) or attribute",
                                 "type": "string"
                               },
                               "all": {
@@ -3613,26 +3605,24 @@
                           "type": "boolean"
                         },
                         "ready": {
-                          "description": "read/extract: wait for destination content before returning data; no network-idle wait.",
+                          "description": "read/extract: wait for matching destination content, not network idle.",
                           "properties": {
                             "selector": {
-                              "description": "CSS selector of destination content",
                               "type": "string"
                             },
                             "text": {
-                              "description": "Expected visible text in that content",
+                              "description": "Visible text",
                               "type": "string"
                             },
                             "url_contains": {
-                              "description": "Expected URL substring",
                               "type": "string"
                             },
                             "reject_text": {
-                              "description": "Stale text that must be absent in that content",
+                              "description": "Text that must be absent",
                               "type": "string"
                             },
                             "absent_selector": {
-                              "description": "Visible loading indicator that must disappear",
+                              "description": "Loader CSS (must disappear)",
                               "type": "string"
                             },
                             "timeout_s": {
@@ -3647,7 +3637,7 @@
                           "type": "object"
                         },
                         "cursor": {
-                          "description": "read/scan: next_cursor; same tab and options.",
+                          "description": "read/scan: next_cursor; same tab/options",
                           "type": "string"
                         },
                         "item_selector": {
@@ -3695,7 +3685,7 @@
                           "type": "integer"
                         },
                         "expect": {
-                          "description": "Check after the action, e.g. {text:'Saved'}, {gone:'Upload'}, {selector}, {url_change:true}, {download:true} (returns the file); timeout_s.",
+                          "description": "Confirm result: {text}, {gone}, {selector}, {url_change:true}, {download:true} (file); timeout_s.",
                           "type": "object"
                         }
                       },

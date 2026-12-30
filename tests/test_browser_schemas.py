@@ -55,6 +55,21 @@ class BrowserSchemaTests(unittest.TestCase):
         self.assertEqual({"required": ["key"]}, rules[("key", "keyboard", "shortcut")])
         self.assertIn({"required": ["handoff_id"]}, rules[("type", "type_text", "paste")]["anyOf"])
 
+    def test_compact_read_schema_keeps_ready_and_continuation_contract(self) -> None:
+        # Compacting descriptive examples must not remove the now-advertised
+        # destination guard, cursor, limits or mode constraints.
+        props = self.tools["browser_act"].inputSchema["properties"]["actions"]["items"]["properties"]
+        ready = props["ready"]
+        self.assertEqual(["selector"], ready["required"])
+        self.assertEqual({"selector", "text", "url_contains", "reject_text", "absent_selector", "timeout_s"},
+                         set(ready["properties"]))
+        self.assertEqual({"type": "number", "minimum": 0.1, "maximum": 15}, ready["properties"]["timeout_s"])
+        self.assertEqual("string", props["cursor"]["type"])
+        self.assertIn("next_cursor", props["cursor"]["description"])
+        self.assertEqual(0, props["offset"]["minimum"])
+        self.assertEqual((256, 100000), (props["max_chars"]["minimum"], props["max_chars"]["maximum"]))
+        self.assertEqual(["auto", "dom", "trusted"], props["input_mode"]["enum"])
+
     def test_invalid_values_fail_validation_before_the_tool_runs(self) -> None:
         cases = [
             ("browser_observe", {"browser": "Safari", "scope": "everything"}),

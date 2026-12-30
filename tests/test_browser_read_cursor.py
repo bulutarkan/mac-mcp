@@ -139,13 +139,16 @@ class ReadCursorTests(unittest.TestCase):
                     self.assertNotIn("read",payload)
 
     def test_safari_ax_frame_refuses_dom_cursor_before_actions_or_snapshot(self):
-        with patch.object(agent, "_safari_frame_call", side_effect=AssertionError("accessed AX frame")):
-            result = agent.browser_act(None, "Safari",
-                                       [{"type":"click", "query":"not dispatched"}, {"type":"read","cursor":"invalid"}],
-                                       tab_handle="tab1", frame="#child", return_state="full")
-        self.assertEqual(0,result["completed_action_count"])
-        self.assert_stale(result["actions"][0])
-        self.assertNotIn("state",result)
+        for field in ("type", "action", "kind", "op"):
+            with self.subTest(field=field), \
+                 patch.object(agent, "_safari_frame_call", side_effect=AssertionError("accessed AX frame")):
+                result = agent.browser_act(None, "Safari",
+                                           [{"type":"click", "query":"not dispatched"}, {field:" READ ","cursor":"invalid"}],
+                                           tab_handle="tab1", frame="#child", return_state="full")
+                self.assertEqual(0,result["completed_action_count"])
+                self.assert_stale(result["actions"][0])
+                self.assertFalse(result["mutation_dispatched"])
+                self.assertNotIn("state",result)
 
     def test_failed_cursor_skips_full_state_observation(self):
         with patch.object(agent, "_resolve_tab_target", return_value=(1, 1)), \

@@ -41,6 +41,24 @@ class NearMatchTests(unittest.TestCase):
         self.assertEqual(5, calls[1]["max_results"])
         self.assertFalse(result["mutation_dispatched"])
 
+    def test_truncated_relaxed_search_cannot_authorize_a_button_rescue(self) -> None:
+        # One exact, actionable native button with a more specific ARIA role
+        # could be rescued when unique. If the bounded list is truncated,
+        # another exact control may be hidden: offer alternatives, never click.
+        row = {"element_id": "e_1", "role": "combobox", "tag": "button",
+               "text": "Open date picker", "confidence": 0.9, "actionable": True}
+        result, calls = _act(
+            [{"type": "click", "query": "Open date picker", "role": "button"}],
+            [{"best_match": None, "matches": []},
+             {"best_match": row, "matches": [row], "matches_truncated": True}],
+        )
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["mutation_dispatched"])
+        self.assertEqual("target_not_found", result["actions"][0]["error"])
+        self.assertEqual("e_1", result["actions"][0]["near_matches"][0]["element_id"])
+        self.assertEqual(2, len(calls))
+        self.assertEqual(5, calls[1]["max_results"])
+
     def test_nothing_to_relax_means_no_second_search(self) -> None:
         result, calls = _act([{"type": "click", "query": "Submit"}], [{"best_match": None, "matches": []}])
         self.assertEqual("target_not_found", result["actions"][0]["error"])

@@ -14,7 +14,7 @@ from typing import Annotated, Any, Callable, Dict, List, Literal, Mapping, Optio
 
 from pydantic import AfterValidator, BeforeValidator, WithJsonSchema
 
-from .tools_browser_agent import _ACT_TYPE_ALIASES, _ACT_TYPES, _MAX_ACTIONS, _fill_values_problem, _extract_fields_problem
+from .tools_browser_agent import _ACT_TYPES, _MAX_ACTIONS, _fill_values_problem, _extract_fields_problem, action_type
 
 _TEXT_TYPES = ("type", "type_text", "paste")
 # Words an agent uses to ask for a change to part of the text. Text actions replace the whole
@@ -48,13 +48,6 @@ ObserveScope = Annotated[
 VisualMode = Annotated[Literal["none", "viewport", "element", "full_page"], BeforeValidator(_mode("none"))]
 ActReturnState = Annotated[Literal["none", "compact", "full"], BeforeValidator(_mode("compact"))]
 DoReturnState = Annotated[Literal["none", "compact", "full"], BeforeValidator(_mode("none"))]
-
-
-def action_type(action: Mapping[str, Any]) -> str:
-    raw = action.get("type")
-    if not raw:
-        raw = next((action.get(key) for key in _ACT_TYPE_ALIASES if action.get(key)), None)
-    return str(raw or "").strip().lower().replace("-", "_")
 
 
 def validate_action(index: int, action: Any) -> Dict[str, Any]:
@@ -122,34 +115,36 @@ def _str(description: str) -> Dict[str, Any]:
 
 # One compact object schema: shared fields once, per-type required fields as
 # if/then rules. A oneOf with a full variant per type was ~14 KB per tool.
+# Keep examples in the tool description instead of duplicating them in each inline field;
+# retain the complete field contract, including unsafe-edit and continuation guidance.
 ACTION_ITEM_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
         "type": {"type": "string", "enum": list(_ACT_TYPES)},
-        "element_id": _str("From observe/find; or use query/role/selector"),
-        "query": _str("Target words, e.g. 'Continue'"),
-        "role": _str("ARIA role, e.g. button, link, textbox, combobox."),
-        "text_match": _str("Visible text the target contains."),
-        "within": _str("Unique phrase of one item"),
+        "element_id": {"type": "string"},
+        "query": {"type": "string"},
+        "role": {"type": "string"},
+        "text_match": {"type": "string"},
+        "within": _str("Unique item phrase"),
         "within_element_id": {"type": "string"},
-        "intent": _str("Only breaks ties."),
-        "text": _str("type/type_text/paste/post: text. wait for=text: the text."),
+        "intent": _str("Tie-breaker only"),
+        "text": _str("type/type_text/paste/post or wait for=text"),
         "clear": {"type": "boolean", "description": "Default true removes ALL existing text, even when only part is "
                   "selected; false appends. No partial edits."},
-        "handoff_id": _str("context_handoff id instead of text."),
-        "option": _str("select: option label or value."),
-        "option_selector": _str("autocomplete_many: options; values: label list"),
-        "selected_selector": _str("autocomplete_many chips"),
-        "key": _str("key/keyboard/shortcut: Enter, Escape, Tab, ArrowDown or one character."),
+        "handoff_id": _str("context_handoff ID instead of text"),
+        "option": _str("select label/value"),
+        "option_selector": _str("autocomplete_many options CSS"),
+        "selected_selector": _str("Selected chip CSS"),
+        "key": {"type": "string"},
         "modifiers": {"type": "array", "items": {"type": "string"}},
         "input_mode": {"type": "string", "enum": ["auto", "dom", "trusted"]},
-        "x": {"type": "number", "description": "Canvas: viewport px, with y."},
+        "x": {"type": "number"},
         "dx": {"type": "number"},
-        "dy": _num("scroll: px down, negative up"),
+        "dy": _num("Scroll px; negative up"),
         "y": {"type": "number"},
-        "for": _str("wait: selector (default), text, element_removed, url_change, network_idle, dom_stable, new_tab. Omit it (and any target) to pause for wait_s."),
-        "url_contains": _str("wait for=new_tab: URL filter."),
-        "selector": _str("CSS"),
+        "for": _str("wait: selector(default), text, element_removed, url_change, network_idle, dom_stable, new_tab; no target: pause wait_s."),
+        "url_contains": {"type": "string"},
+        "selector": {"type": "string"},
         "timeout_s": {"type": "number", "minimum": 0},
         "wait_s": {"type": "number", "minimum": 0},
         "required": {"type": "boolean"},
@@ -158,7 +153,7 @@ ACTION_ITEM_SCHEMA: Dict[str, Any] = {
                 "name": {"type": "string", "minLength": 1, "maxLength": 80},
                 "selector": {"type": "string", "minLength": 1, "maxLength": 1000},
                 "semantic": {"type": "string", "minLength": 1, "maxLength": 1000},
-                "attr": _str("text (default) or attribute name"),
+                "attr": _str("text(default) or attribute"),
                 "all": {"type": "boolean"},
                 "max_items": {"type": "integer", "minimum": 1, "maximum": 100},
                 "offset": {"type": "integer", "minimum": 0},
@@ -168,13 +163,13 @@ ACTION_ITEM_SCHEMA: Dict[str, Any] = {
         "max_chars": {"type": "integer", "minimum": 256, "maximum": 100000, "description": "read: default 40000"},
         "offset": {"type": "integer", "minimum": 0, "description": "read: legacy next_offset"},
         "load_more": {"type": "boolean", "description": "read: false = no scroll"},
-        "ready": {"type":"object", "description":"read/extract: wait for destination content before returning data; no network-idle wait.",
-                  "required":["selector"], "properties":{"selector":_str("CSS selector of destination content"),
-                  "text":_str("Expected visible text in that content"),"url_contains":_str("Expected URL substring"),
-                  "reject_text":_str("Stale text that must be absent in that content"),
-                  "absent_selector":_str("Visible loading indicator that must disappear"),
+        "ready": {"type":"object", "description":"read/extract: wait for matching destination content, not network idle.",
+                  "required":["selector"], "properties":{"selector":{"type": "string"},
+                  "text":_str("Visible text"),"url_contains":{"type": "string"},
+                  "reject_text":_str("Text that must be absent"),
+                  "absent_selector":_str("Loader CSS (must disappear)"),
                   "timeout_s":{"type":"number","minimum":0.1,"maximum":15}}},
-        "cursor": _str("read/scan: next_cursor; same tab and options."),
+        "cursor": _str("read/scan: next_cursor; same tab/options"),
         "item_selector": {"type": "string"},
         "key_field": {"type": "string", "enum": ["text", "href"]},
         "max_items": {"type": "integer", "minimum": 1, "maximum": 500},
@@ -185,8 +180,8 @@ ACTION_ITEM_SCHEMA: Dict[str, Any] = {
         "to_query": {"type": "string"},
         "to_role": {"type": "string"},
         "hold_ms": {"type": "integer", "minimum": 0, "maximum": 3000},
-        "expect": {"type": "object", "description": "Check after the action, e.g. {text:'Saved'}, {gone:'Upload'}, "
-                   "{selector}, {url_change:true}, {download:true} (returns the file); timeout_s."},
+        "expect": {"type": "object", "description": "Confirm result: {text}, {gone}, {selector}, {url_change:true}, "
+                   "{download:true} (file); timeout_s."},
     },
     "required": ["type"],
     "additionalProperties": True,

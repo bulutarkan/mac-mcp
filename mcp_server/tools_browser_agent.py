@@ -16,7 +16,7 @@ import uuid
 from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from fastapi import HTTPException, status
 from mcp.server.fastmcp.utilities.types import Image
@@ -5323,6 +5323,15 @@ _ACT_TYPES = (
 _ACT_TYPE_ALIASES = ("action", "kind", "op")
 
 
+def _raw_action_type(action: Mapping[str, Any]) -> Any:
+    return action.get("type") or next((action.get(key) for key in _ACT_TYPE_ALIASES if action.get(key)), None)
+
+
+def action_type(action: Mapping[str, Any]) -> str:
+    """Resolve the action kind exactly as the public argument validator does."""
+    return str(_raw_action_type(action) or "").strip().lower().replace("-", "_")
+
+
 # expect: what must be true after an action for its intended result to count as done.
 _EXPECT_KINDS = {"text": "text", "gone": "text_gone", "selector": "selector", "url_change": "url_change",
                  "download": "download"}
@@ -5653,11 +5662,9 @@ def normalize_act_actions(actions: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     for index, action in enumerate(actions):
         if not isinstance(action, dict):
             raise mark_not_executed(HTTPException(status.HTTP_400_BAD_REQUEST, "Each action must be an object."))
-        raw = action.get("type")
-        if not raw:
-            raw = next((action.get(key) for key in _ACT_TYPE_ALIASES if action.get(key)), None)
-        typ = str(raw or "").strip().lower().replace("-", "_")
+        typ = action_type(action)
         if typ not in _ACT_TYPES:
+            raw = _raw_action_type(action)
             raise mark_not_executed(HTTPException(
                 status.HTTP_400_BAD_REQUEST,
                 f"actions[{index}] has unsupported type {str(raw or '')!r}; "
@@ -6020,7 +6027,9 @@ def _browser_act_locked(
                 if not str(loose.get("query") or "").strip():
                     loose["query"] = str(match_text or "")
                 if (role or match_text) and str(loose.get("query") or "").strip():
-                    loose["max_results"] = 10
+                    # The response only offers five alternatives. A truncated
+                    # relaxed search also precludes the unique-button rescue.
+                    loose["max_results"] = 5
                     relaxed = browser_find(settings, browser, **loose)
                     rescue = _unique_button_activation_rescue(action, query, role, match_text, relaxed)
                     if rescue is not None:
@@ -7397,7 +7406,6 @@ def browser_act(settings: Settings, browser: str, actions: List[Dict[str, Any]],
     # Safari's AX frame transport cannot produce a DOM read cursor. Reject the
     # incompatible batch before actions or an AX state snapshot can run.
     if frame and _norm_browser(browser) == "Safari":
-        from .browser_schemas import action_type
         if any(isinstance(a, dict) and a.get("cursor") is not None and action_type(a) == "read" for a in actions):
             error = read_pagination.stale()
             return {**error, "actions": [error], "completed_action_count": 0, "mutation_dispatched": False}
