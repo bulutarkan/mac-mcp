@@ -102,7 +102,7 @@ from .tools_browser_agent import (
 )
 from .tools_browser import _norm_browser
 from . import browser_checkpoint, browser_tabs
-from .tool_cancellation import cancellable_sleep
+from .tool_cancellation import cancellable_sleep, cancellation_checkpoint, cancellation_cleanup_scope, current_tool_cancellation
 from .tools_interactive import ask_confirmation, ask_user, ask_user_mcp_result
 from .tools_voice import ask_user_voice, voice_capture
 from . import storage_review as storage_review_tool
@@ -292,6 +292,37 @@ BROWSER_ACT_DESCRIPTION = (
     "In Safari, browser_observe and browser_act reach the frame through Accessibility (the tab must be the one its "
     "window shows): click, fill, type, select, check and uncheck."
 )
+
+class _PendingCreatedTabs:
+    """Own each close_after open until its synchronous page worker has taken responsibility.
+
+    asyncio can cancel to_thread before a worker starts, or discard a late open result.
+    Neither case transfers ownership to an awaiter that can no longer close the tab.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._finished = False
+        self._parked: Dict[str, Dict[str, Any]] = {}
+
+    def park(self, key: str, opened: Dict[str, Any]) -> bool:
+        with self._lock:
+            if self._finished:
+                return False
+            self._parked[key] = opened
+            return True
+
+    def take(self, key: str) -> bool:
+        with self._lock:
+            return self._parked.pop(key, None) is not None
+
+    def finish(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            self._finished = True
+            pending = list(self._parked.values())
+            self._parked.clear()
+            return pending
+
 
 _BROWSER_DO_OUTPUT_BUDGET_BYTES = 8_192
 
@@ -501,7 +532,7 @@ def _fit_browser_do_output(payload: Dict[str, Any], budget_bytes: int = _BROWSER
         core: Dict[str, Any] = {
             key: out.get(key)
             for key in ("ok", "url", "final_url", "title", "tab_handle", "closed", "mutation_dispatched",
-                        "navigation_pending", "unconfirmed_actions")
+                        "navigation_pending", "unconfirmed_actions", "cleanup_error", "page_ok", "outcome_unknown")
             if key in out
         }
         if core_data is not None:
@@ -2471,6 +2502,33 @@ def create_app():
                                     submit=submit, window_index=window_index, tab_index=tab_index, frame=frame),
         )
 
+    def _has_created_identity(opened: Dict[str, Any]) -> bool:
+        generation = opened.get("lease_generation")
+        native = str(opened.get("created_native_id") or "")
+        return (bool(str(opened.get("tab_handle") or "").strip()) and type(generation) is int and generation >= 0
+                and native.isascii() and native.isdecimal() and bool(native.strip("0")))
+
+    def _browser_do_cleanup(browser: str, opened: Dict[str, Any]) -> Dict[str, Any]:
+        """Close exactly the tab returned by this open, without rebinding after failure."""
+        handle = opened.get("tab_handle")
+        generation = opened.get("lease_generation")
+        native_id = str(opened.get("created_native_id") or "")
+        if not _has_created_identity(opened):
+            return {"closed": False, "cleanup_error": "temporary_tab_identity_unavailable"}
+        try:
+            # The transaction's worker owns cleanup even after cooperative cancellation.
+            # Do not replay the action or disable takeover/lease checks.
+            with cancellation_cleanup_scope():
+                result = _log(audit_logger, "browser_close_tab", lambda: browser_close_tab(
+                    settings, browser=browser, tab_handle=handle, expected_created_generation=generation, expected_native_id=native_id))
+            if result.get("ok"):
+                return {"closed": True}
+            return {"closed": False, "cleanup_error": "temporary_tab_close_unconfirmed"}
+        except (Exception, asyncio.CancelledError) as exc:
+            detail = exc.detail if isinstance(exc, HTTPException) else None
+            code = detail.get("error") if isinstance(detail, dict) else None
+            return {"closed": False, "cleanup_error": code or "temporary_tab_close_failed"}
+
     def _browser_do_page(browser: str, url: Optional[str], actions: Optional[List[Dict[str, Any]]],
                          new_tab: Optional[bool], background: bool, window_index: int, tab_index: Optional[int],
                          tab_handle: Optional[str], wait_after_open: bool, return_state: str,
@@ -2486,86 +2544,103 @@ def create_app():
             # A named tab is where the caller works: go on there. A tab to be closed again is always its own.
             new_tab = close_after or not tab_handle
             offer_own_tab = bool(url and new_tab and not close_after and opened is None)
-        # Reject a malformed action before the tab is opened or navigated.
-        requested_actions = normalize_act_actions(list(actions)) if actions else []
-        work_actions = list(requested_actions)
-        scan_count = sum(1 for action in work_actions if action.get("type") == "scan")
-        if scan_count:
-            share = max(1_024, _BROWSER_DO_SCAN_BYTES // scan_count)
-            work_actions = [
-                {**action, "max_bytes": min(int(action.get("max_bytes") or share), share)}
-                if action.get("type") == "scan" else action
-                for action in work_actions
-            ]
-        read_count = sum(1 for action in work_actions if action.get("type") == "read")
-        if read_count > 1:
-            # Every read comes back, so they share what one read may return.
-            share = _BROWSER_DO_READ_CHARS // read_count
-            work_actions = [{"max_chars": share, **action} if action.get("type") == "read" else action for action in work_actions]
-        if close_after:
-            # The tab is gone afterwards, so there is nothing to click on from here.
-            work_actions = [{"links": False, **action} if action.get("type") == "read" else action for action in work_actions]
-        semantic_fields = semantic_extract_fields(extract) if extract is not None else None
-        explicit_destination = bool(work_actions and work_actions[0].get("ready"))
-        automatic_actions = (1 if semantic_fields else 0) + (1 if (url or opened) and wait_after_open and not explicit_destination else 0)
-        if len(work_actions) + automatic_actions > 20:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "browser_do transaction may contain at most 20 actions including automatic wait/extract actions.")
-        # close_after closes the tab this call opens: without a url no tab is opened, and finding that out after
-        # the actions ran reported a failure for work that was done (roadmap #32).
-        if close_after and opened is None and (not new_tab or not url):
-            raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                                "close_after needs url and new_tab=true: it closes the tab browser_do opens.")
-        if url and opened is None:
-            opened = browser_open_url(
-                settings, browser=browser, url=url, new_tab=new_tab, background=background,
-                window_index=window_index, tab_index=(tab_index if not new_tab else None),
-                tab_handle=tab_handle, claim_visual=not wait_after_open,
-            )
-            if not new_tab and tab_handle and opened.get("tab_handle") != tab_handle:
-                raise HTTPException(
-                    status.HTTP_409_CONFLICT,
-                    {"ok": False, "error": "browser_do_target_changed", "retryable": True, "tab_handle": tab_handle},
-                )
-        if opened is not None:
-            handle = opened.get("tab_handle") or handle
-            if offer_own_tab and url:
-                reusable = browser_tabs.own_open_tab_on_site(browser, url, exclude=handle)
-            if wait_after_open and not explicit_destination:
-                work_actions.insert(0, {"type": "wait", "for": "network_idle", "timeout_s": 4, "stable_ms": 300,
-                                        "content_settle": True, "required": False})
-        if semantic_fields:
-            work_actions.append({"type": "extract", "fields": semantic_fields, "max_chars": 6_000})
-        elif not requested_actions:
-            work_actions.append({
-                "type": "extract",
-                "fields": [
-                    {"name": "h1", "selector": "h1", "attr": "text"},
-                    {"name": "paragraphs", "selector": "p", "attr": "text", "all": True, "max_items": 20},
-                ],
-                "max_chars": 3000,
-            })
+        cleanup: Dict[str, Any] = {"closed": False}
+        failure: Optional[BaseException] = None
         try:
+            # Reject a malformed action before the tab is opened or navigated.
+            requested_actions = normalize_act_actions(list(actions)) if actions else []
+            work_actions = list(requested_actions)
+            scan_count = sum(1 for action in work_actions if action.get("type") == "scan")
+            if scan_count:
+                share = max(1_024, _BROWSER_DO_SCAN_BYTES // scan_count)
+                work_actions = [
+                    {**action, "max_bytes": min(int(action.get("max_bytes") or share), share)}
+                    if action.get("type") == "scan" else action
+                    for action in work_actions
+                ]
+            read_count = sum(1 for action in work_actions if action.get("type") == "read")
+            if read_count > 1:
+                # Every read comes back, so they share what one read may return.
+                share = _BROWSER_DO_READ_CHARS // read_count
+                work_actions = [{"max_chars": share, **action} if action.get("type") == "read" else action for action in work_actions]
+            if close_after:
+                # The tab is gone afterwards, so there is nothing to click on from here.
+                work_actions = [{"links": False, **action} if action.get("type") == "read" else action for action in work_actions]
+            semantic_fields = semantic_extract_fields(extract) if extract is not None else None
+            explicit_destination = bool(work_actions and work_actions[0].get("ready"))
+            automatic_actions = (1 if semantic_fields else 0) + (1 if (url or opened) and wait_after_open and not explicit_destination else 0)
+            if len(work_actions) + automatic_actions > 20:
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, "browser_do transaction may contain at most 20 actions including automatic wait/extract actions.")
+            # close_after closes the tab this call opens: without a url no tab is opened, and finding that out after
+            # the actions ran reported a failure for work that was done (roadmap #32).
+            if close_after and opened is None and (not new_tab or not url):
+                raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                                    "close_after needs url and new_tab=true: it closes the tab browser_do opens.")
+            if url and opened is None:
+                opened = browser_open_url(
+                    settings, browser=browser, url=url, new_tab=new_tab, background=background,
+                    window_index=window_index, tab_index=(tab_index if not new_tab else None),
+                    tab_handle=tab_handle, claim_visual=not wait_after_open, capture_created_identity=close_after,
+                )
+                if not new_tab and tab_handle and opened.get("tab_handle") != tab_handle:
+                    raise HTTPException(
+                        status.HTTP_409_CONFLICT,
+                        {"ok": False, "error": "browser_do_target_changed", "retryable": True, "tab_handle": tab_handle},
+                    )
+            if opened is not None:
+                if close_after and (not _has_created_identity(opened) or opened.get("tab_handle") == tab_handle):
+                    raise HTTPException(status.HTTP_409_CONFLICT, {
+                        "ok": False, "error": "temporary_tab_identity_unavailable",
+                        "message": "The new temporary tab identity was not confirmed; no page actions were dispatched.",
+                    })
+                handle = opened.get("tab_handle") or handle
+                if offer_own_tab and url:
+                    reusable = browser_tabs.own_open_tab_on_site(browser, url, exclude=handle)
+                if wait_after_open and not explicit_destination:
+                    work_actions.insert(0, {"type": "wait", "for": "network_idle", "timeout_s": 4, "stable_ms": 300,
+                                            "content_settle": True, "required": False})
+            if semantic_fields:
+                work_actions.append({"type": "extract", "fields": semantic_fields, "max_chars": 6_000})
+            elif not requested_actions:
+                work_actions.append({
+                    "type": "extract",
+                    "fields": [
+                        {"name": "h1", "selector": "h1", "attr": "text"},
+                        {"name": "paragraphs", "selector": "p", "attr": "text", "all": True, "max_items": 20},
+                    ],
+                    "max_chars": 3000,
+                })
+            cancellation_checkpoint()  # do not start page actions after a cancelled open
             result = browser_act(
                 settings, browser=browser, actions=work_actions, window_index=window_index,
                 tab_index=tab_index, tab_handle=handle, return_state=return_state,
                 allow_foreground=allow_foreground,
             )
-        except HTTPException as exc:
+        except BaseException as exc:
+            failure = exc
             if opened:
-                # The tab was already opened or navigated, so this call did act.
+                # Opening/navigating was already dispatched; never label this transaction unexecuted.
                 clear_not_executed(exc)
             raise
+        finally:
+            if close_after and opened is not None and new_tab:
+                cleanup = (
+                    {"closed": False, "cleanup_error": "temporary_tab_identity_unavailable"}
+                    if opened.get("tab_handle") == tab_handle else _browser_do_cleanup(browser, opened)
+                )
+                if isinstance(failure, HTTPException):
+                    detail = failure.detail if isinstance(failure.detail, dict) else {
+                        "error": "browser_do_failed", "message": str(failure.detail)}
+                    failure.detail = {**detail, **cleanup}
         if opened:
             result["opened"] = {k: opened.get(k) for k in ("url", "window_index", "tab_index", "tab_handle", "background") if k in opened}
-        closed = False
+        closed = cleanup["closed"]
         if close_after:
-            if not opened or not handle:
-                raise HTTPException(status.HTTP_400_BAD_REQUEST, "close_after is only allowed for a tab newly opened by browser_do.")
-            browser_close_tab(settings, browser=browser, tab_handle=handle)
-            closed = True
+            result.update(cleanup)
+            if not closed and result.get("ok"):
+                # The page action succeeded, but the requested transaction did not finish.
+                result.update(ok=False, page_ok=True)
         if debug:
-            if closed:
-                result["closed"] = True
             return result
         data: Dict[str, Any] = {}
         final_url = None
@@ -2636,6 +2711,12 @@ def create_app():
             "mutation_dispatched": bool(result.get("mutation_dispatched") or opened),
         }
         compact.update(extraction_meta)
+        if "cleanup_error" in cleanup:
+            compact["cleanup_error"] = cleanup["cleanup_error"]
+            if result.get("page_ok"):
+                compact["page_ok"] = True
+        if "outcome_unknown" in result:
+            compact["outcome_unknown"] = result["outcome_unknown"]
         # url is the page last read. Say so when the tab is on another one now, or when data joins several pages.
         state = result.get("state") if isinstance(result.get("state"), dict) else {}
         now = state.get("url") or progress.get("url")
@@ -2691,7 +2772,8 @@ def create_app():
         """One page's refusal or failure in a several-page browser_do, reported in place of its result."""
         detail = exc.detail if isinstance(exc.detail, dict) else {"error": "browser_do_failed", "message": str(exc.detail)}
         return {"ok": False, **known, **{key: detail[key] for key in (
-            "error", "message", "reason_code", "retryable", "owner", "owner_took_over", "human_priority") if key in detail},
+            "error", "message", "reason_code", "retryable", "owner", "owner_took_over", "human_priority",
+            "closed", "cleanup_error", "outcome_unknown") if key in detail},
             # False: the page may have changed before the failure; never replay it blindly.
             "not_executed": exception_not_executed(exc)}
 
@@ -2699,7 +2781,8 @@ def create_app():
                                actions: Optional[List[Dict[str, Any]]], *, url: Optional[str],
                                tab_handle: Optional[str], new_tab: Optional[bool], background: bool,
                                allow_foreground: bool, wait_after_open: bool, return_state: str,
-                               close_after: bool, debug: bool, extract: Optional[List[str]]) -> Dict[str, Any]:
+                               close_after: bool, debug: bool, extract: Optional[List[str]],
+                               pending: Optional[_PendingCreatedTabs]) -> Dict[str, Any]:
         """browser_do over several pages in one call: urls=[...] opens each in a new background tab (#140),
         tabs=[...] works in tabs that are already open (#137). Each page is its own browser_do or browser_act
         with its own tab lease, so a tab another agent holds or the owner took over is reported for that tab,
@@ -2722,11 +2805,23 @@ def create_app():
             # Open every tab first, one after another (opening is serial per browser anyway); then the pages
             # are worked on, at the same time in Chrome.
             # The actions may change these pages: they are this call's own new tabs.
+            def open_one(target: str) -> Dict[str, Any]:
+                opened = browser_open_url(settings, browser=b, url=target, new_tab=True, background=True,
+                                          claim_visual=not wait_after_open, capture_created_identity=close_after)
+                if pending is not None and not pending.park(target, opened):
+                    # The outer await was cancelled while this open was still in flight.
+                    _browser_do_cleanup(b, opened)
+                return opened
+
+            def work_one(target: str, opened: Dict[str, Any]) -> Dict[str, Any]:
+                if pending is not None and not pending.take(target):
+                    raise HTTPException(status.HTTP_409_CONFLICT, {"error": "temporary_tab_no_longer_owned"})
+                return _browser_do_page(b, None, actions, True, True, 1, None, None, wait_after_open,
+                                        return_state, False, close_after, debug, extract, preopened=opened)
+
             for target in targets:
                 try:
-                    opened = await asyncio.to_thread(_log, audit_logger, "browser_do", lambda target=target: browser_open_url(
-                        settings, browser=b, url=target, new_tab=True, background=True,
-                        claim_visual=not wait_after_open))
+                    opened = await asyncio.to_thread(_log, audit_logger, "browser_do", lambda target=target: open_one(target))
                 except HTTPException as exc:
                     jobs.append(_browser_do_failure(exc, requested_url=target))
                     continue
@@ -2735,9 +2830,7 @@ def create_app():
                     jobs.append({"ok": False, "requested_url": target, "error": "no_tab_handle",
                                  "message": "The tab opened without a tab_handle, so it was not used."})
                     continue
-                jobs.append((target, handle, lambda opened=opened: _browser_do_page(
-                    b, None, actions, True, True, 1, None, None, wait_after_open, return_state, False,
-                    close_after, debug, extract, preopened=opened)))
+                jobs.append((target, handle, lambda target=target, opened=opened: work_one(target, opened)))
         else:
             entries: List[Any] = []
             for item in tabs or []:
@@ -2779,14 +2872,6 @@ def create_app():
                 page = await asyncio.to_thread(_log, audit_logger, "browser_do", call)
             except HTTPException as exc:
                 page = _browser_do_failure(exc, tab_handle=handle)
-                if target and close_after:
-                    # This call opened the tab: close it as asked, also when its actions failed.
-                    try:
-                        await asyncio.to_thread(_log, audit_logger, "browser_close_tab", lambda: browser_close_tab(
-                            settings, browser=b, tab_handle=handle))
-                        page["closed"] = True
-                    except HTTPException:
-                        page["closed"] = False
             if target:
                 page.setdefault("requested_url", target)
             return page
@@ -2845,11 +2930,28 @@ def create_app():
                           urls: Optional[List[str]] = None) -> Dict[str, Any]:
         call_arguments = dict(locals())  # read before anything else is bound here
         if tabs is not None or urls is not None:
-            return await _browser_do_many(
-                browser, urls, tabs, actions, url=url, tab_handle=tab_handle, new_tab=new_tab, background=background,
-                allow_foreground=allow_foreground, wait_after_open=wait_after_open, return_state=return_state,
-                close_after=close_after, debug=debug, extract=extract,
-            )
+            pending = _PendingCreatedTabs() if urls is not None and close_after else None
+            try:
+                return await _browser_do_many(
+                    browser, urls, tabs, actions, url=url, tab_handle=tab_handle, new_tab=new_tab, background=background,
+                    allow_foreground=allow_foreground, wait_after_open=wait_after_open, return_state=return_state,
+                    close_after=close_after, debug=debug, extract=extract, pending=pending,
+                )
+            except asyncio.CancelledError:
+                # Signal already-running sync workers before awaiting cleanup for queued opens.
+                scope = current_tool_cancellation()
+                if scope is not None:
+                    scope.cancel("client_cancelled")
+                raise
+            finally:
+                # In-flight opens register late and clean themselves; in-flight page actions
+                # have taken their receipt and close in their own finally, never twice.
+                orphans = pending.finish() if pending is not None else []
+                if orphans:
+                    def close_pending() -> None:
+                        for orphan in orphans:
+                            _browser_do_cleanup(browser, orphan)
+                    await asyncio.shield(asyncio.to_thread(close_pending))
         outcome = await asyncio.to_thread(_log, audit_logger, "browser_do", lambda: _browser_do_page(
             browser, url, actions, new_tab, background, window_index, tab_index, tab_handle, wait_after_open,
             return_state, allow_foreground, close_after, debug, extract))

@@ -883,6 +883,20 @@ def _chrome_navigate_in_page(
         time.sleep(0.25)
 
 
+def _temporary_create_receipt(
+    capture: bool, row: Optional[Dict[str, Any]], *, expected_native: Any, existing: bool = False,
+) -> Dict[str, Any]:
+    """Only a verified new object can be handed to close_after, including for direct (lease 0) calls."""
+    if not capture:
+        return {}
+    native = str((row or {}).get("native_id") or "")
+    if (existing or not (row or {}).get("tab_handle") or not native.isascii() or not native.isdecimal()
+            or not native.strip("0") or native != str(expected_native or "")):
+        raise HTTPException(status.HTTP_409_CONFLICT, {"error": "temporary_tab_identity_unavailable",
+                            "message": "The exact newly created tab was not confirmed; no page action or close attempted."})
+    return {"created_native_id": native}
+
+
 def browser_open_url(
     settings: Settings,
     browser: str,
@@ -894,6 +908,7 @@ def browser_open_url(
     tab_index: Optional[int] = None,
     tab_handle: Optional[str] = None,
     claim_visual: bool = True,
+    capture_created_identity: bool = False,
 ) -> Dict[str, Any]:
     """Open or navigate a tab. claim_visual=False leaves the page marker to the caller's next step."""
     b = _norm_browser(browser)
@@ -1094,6 +1109,10 @@ def browser_open_url(
             opened_index = int(created.get("tab_index") or opened_index)
             created_window = int(created.get("window_index") or target_window)
             handle = str(created.get("tab_handle") or "") or None
+            receipt = _temporary_create_receipt(
+                capture_created_identity, created, expected_native=created.get("native_id"),
+                existing=handle in before_handles or str(created.get("native_id") or "") in before_native_ids,
+            )
             # Mark before any further tab scan: the new tab's Safari process may
             # swap while the lease claim below is still resolving the handle.
             browser_tabs.expect_safari_navigation(handle, expected_url=url)
@@ -1117,10 +1136,12 @@ def browser_open_url(
             "lease_generation": (lease or {}).get("generation"),
             "visual_claimed": visual_claimed,
             "foreground_forced": False if background else True,
+            **receipt,
         }
     else:
         if background and not _chrome_is_running():
             created, transport = _open_chrome_cold_background(url)
+            receipt = _temporary_create_receipt(capture_created_identity, created, expected_native=transport.get("chrome_tab_id"))
             opened_index = int(created["tab_index"])
             observed_url = _validate_observed_navigation(settings, b, url, created, new_tab=True)
             handle = str(created.get("tab_handle") or "") or None
@@ -1136,10 +1157,12 @@ def browser_open_url(
                 "lease_generation": (lease or {}).get("generation"), "visual_claimed": visual_claimed,
                 "foreground_forced": False, "background_transport": "chrome_cold_launch",
                 "chrome_tab_id": transport.get("chrome_tab_id"),
+                **receipt,
                 "companion_connected": bool(transport.get("companion_connected")),
             }
         if background:
             created, transport = _open_chrome_background_tab_via_extension(url, target_window)
+            receipt = _temporary_create_receipt(capture_created_identity, created, expected_native=transport.get("chrome_tab_id"))
             opened_index = int(created["tab_index"])
             observed_url = _validate_observed_navigation(settings, b, url, created, new_tab=True)
             handle = str(created.get("tab_handle") or "") or None
@@ -1155,6 +1178,7 @@ def browser_open_url(
                 "lease_generation": (lease or {}).get("generation"), "visual_claimed": visual_claimed,
                 "foreground_forced": False, "background_transport": "chrome_extension",
                 "chrome_tab_id": transport.get("chrome_tab_id"),
+                **receipt,
             }
         script = f'''
         tell application "Google Chrome"
@@ -1172,17 +1196,30 @@ def browser_open_url(
                     set active tab index to previousIndex
                 end if
             end tell
-            return newIndex
+            return {('(id of newTab) as text' if capture_created_identity else 'newIndex')}
         end tell
         '''
 
     raw = _run_osascript(script, timeout_s=30)
-    try:
-        opened_index = int(str(raw).strip())
-    except Exception:
-        opened_index = 1
     created_window = target_window
-    created = browser_tabs.find_created(b, created_window, opened_index)
+    if capture_created_identity:
+        # Foreground Chrome: concurrent UI edits can shift an index. The create command
+        # returned the native ID of its actual newTab object, not a guessed position.
+        native_id = str(raw or "").strip()
+        matches = [row for row in browser_tabs.list_tabs(b) if native_id.isdecimal() and native_id != "0"
+                   and str(row.get("native_id")) == native_id]
+        if len(matches) != 1:
+            raise HTTPException(status.HTTP_409_CONFLICT, {"error": "temporary_tab_identity_unavailable",
+                                "message": "Created Chrome tab identity could not be confirmed; no further action."})
+        created = matches[0]
+        opened_index = int(created["tab_index"])
+        created_window = int(created["window_index"])
+    else:
+        try:
+            opened_index = int(str(raw).strip())
+        except (TypeError, ValueError):
+            opened_index = 1
+        created = browser_tabs.find_created(b, created_window, opened_index)
     observed_url = _validate_observed_navigation(settings, b, url, created, new_tab=True)
     handle = created.get("tab_handle") if created else None
     lease = browser_tabs.claim_created_tab(b, handle) if handle else None
@@ -1202,6 +1239,7 @@ def browser_open_url(
         "lease_generation": (lease or {}).get("generation"),
         "visual_claimed": visual_claimed,
         "foreground_forced": False if background else True,
+        **({"created_native_id": (created or {}).get("native_id")} if capture_created_identity else {}),
     }
 
 
@@ -1286,8 +1324,16 @@ def browser_close_tab(
     tab_index: int = 1,
     tab_handle: Optional[str] = None,
     tab_handles: Optional[List[str]] = None,
+    expected_created_generation: Optional[int] = None,
+    expected_native_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     b = _norm_browser(browser)
+    guarded = expected_created_generation is not None
+    if (guarded or expected_native_id is not None) and (
+        not guarded or not expected_native_id or not expected_native_id.isascii() or not expected_native_id.isdecimal() or not expected_native_id.strip("0")
+        or not str(tab_handle or "").strip() or tab_handles is not None
+    ):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Temporary tab cleanup requires a single stable tab handle.")
 
     requested_handles: List[str] = []
     if tab_handle:
@@ -1306,8 +1352,9 @@ def browser_close_tab(
         # multi-tab close. Each close still re-resolves its stable handle afterward,
         # so shifting tab/window indices are safe.
         requested_handles = list(dict.fromkeys(requested_handles))
-        current_tabs = {str(row.get("tab_handle") or ""): row for row in browser_tabs.list_tabs(b)}
-        missing = [handle for handle in requested_handles if handle not in current_tabs]
+        # A single guarded close resolves its stable handle under the lease below.
+        current_tabs = {} if guarded else {str(row.get("tab_handle") or ""): row for row in browser_tabs.list_tabs(b)}
+        missing = [] if guarded else [handle for handle in requested_handles if handle not in current_tabs]
         if missing:
             raise HTTPException(
                 status.HTTP_404_NOT_FOUND,
@@ -1322,15 +1369,47 @@ def browser_close_tab(
         closed: List[Dict[str, Any]] = []
         for handle in requested_handles:
             with _tab_lease(b, handle, window_index, tab_index, mutation=True, observe=False) as target:
-                guard = _tab_identity_guard(target)
-                script = f'''
-                tell application "{b}"
-                    tell window {target.window_index}
-                        {guard}
+                if expected_created_generation is not None and not browser_tabs.matches_created_tab_lease(
+                    target, expected_created_generation
+                ):
+                    raise HTTPException(status.HTTP_409_CONFLICT, {
+                        "ok": False, "error": "temporary_tab_lease_changed",
+                        "message": "The original temporary tab lease changed; the tab was not closed.",
+                        "outcome_unknown": False,
+                    })
+                if guarded:
+                    # Safari can reassign a logical handle after a process swap. A destructive
+                    # cleanup must never follow it, break ties by position, or match by URL/title.
+                    if target.native_id != expected_native_id:
+                        raise HTTPException(status.HTTP_409_CONFLICT, {"error": "temporary_tab_identity_changed"})
+                    prop = "id" if b == "Google Chrome" else "pid"
+                    script = f'''
+                    tell application "{b}"
+                        set targetTab to missing value
+                        repeat with candidateWindow in windows
+                            tell candidateWindow
+                                set targetMatches to (every tab whose {prop} is "{expected_native_id}")
+                            end tell
+                            if (count of targetMatches) > 1 then error "{_TAB_IDENTITY_CHANGED}"
+                            if (count of targetMatches) is 1 then
+                                if targetTab is not missing value then error "{_TAB_IDENTITY_CHANGED}"
+                                set targetTab to item 1 of targetMatches
+                            end if
+                        end repeat
+                        if targetTab is missing value then error "{_TAB_TARGET_MISSING}"
                         close targetTab
                     end tell
-                end tell
-                '''
+                    '''
+                else:
+                    guard = _tab_identity_guard(target)
+                    script = f'''
+                    tell application "{b}"
+                        tell window {target.window_index}
+                            {guard}
+                            close targetTab
+                        end tell
+                    end tell
+                    '''
                 _run_osascript(script, timeout_s=30)
                 browser_tabs.forget(target.tab_handle)
                 closed.append({

@@ -318,6 +318,27 @@ def logical_lease_snapshot() -> Dict[str, Dict[str, Any]]:
         return {handle: dict(lease) for handle, lease in _LOGICAL_LEASES.items()}
 
 
+def matches_created_tab_lease(target: TabTarget, expected_generation: int) -> bool:
+    """A cleanup may close its own temporary tab, not claim a new lease.
+
+    Direct (non-agent) calls have generation zero. Refuse cleanup if an agent
+    has claimed that tab since it was opened, even if its lease has expired.
+    """
+    if owner_takeover_block(target.tab_handle) is not None:
+        return False
+    owner, _, _ = _logical_owner()
+    with _LEASE_LOCK:
+        _prune_logical_leases_locked()
+        active = _LOGICAL_LEASES.get(target.tab_handle)
+        if expected_generation == 0:
+            return not owner and active is None and target.tab_handle not in _LEASE_HISTORY
+        return bool(
+            owner and active and active.get("owner") == owner
+            and active.get("created") and target.lease_generation == expected_generation
+            and int(active.get("generation") or 0) == expected_generation
+        )
+
+
 def own_open_tab_on_site(browser: str, url: str, *, exclude: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """The latest tab this caller itself opened on the same site and still has, so it can go on there.
 

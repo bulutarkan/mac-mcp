@@ -92,7 +92,7 @@ class BrowserDoChainTests(_BrowserDoCase):
         """The browser_open_url call a browser_do(url=...) makes."""
         done = {"ok": True, "actions": [_read("b")]}
         with patch.object(main, "browser_act", return_value=done), \
-                patch.object(main, "browser_open_url", return_value={"ok": True, "tab_handle": "t-1"}) as opened, \
+                patch.object(main, "browser_open_url", return_value={"ok": True, "tab_handle": "t-1", "created_native_id": "102", "lease_generation": 0}) as opened, \
                 patch.object(main, "browser_close_tab", return_value={"ok": True}):
             asyncio.run(self.mcp.call_tool("browser_do", {
                 "description": "Open a page", "browser": "Safari", "url": "https://a.test/b",

@@ -25,7 +25,7 @@ _HELD = {"ok": False, "error": "tab_owned_by_other_agent", "retryable": True,
 
 def _opened(url: str) -> dict:
     handle = "t-" + url.rsplit("/", 1)[-1]
-    return {"ok": True, "url": url, "tab_handle": handle, "window_index": 1, "tab_index": 2, "background": True}
+    return {"ok": True, "url": url, "tab_handle": handle, "created_native_id": "102", "lease_generation": 0, "window_index": 1, "tab_index": 2, "background": True}
 
 
 class BrowserDoManyTests(unittest.TestCase):
