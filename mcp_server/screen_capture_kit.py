@@ -133,6 +133,8 @@ def capture(pid: int, window_id: int, frame: Dict[str, Any], edge: int, max_byte
         header = json.loads(_read(proc.stdout.fileno(), deadline, 512, newline=True))
         size = int(header["bytes"])
         if header.get("error"):
+            if size != 0:
+                raise ValueError("invalid error frame")
             code = str(header["error"])
             return None, code if code.startswith("SCK_") and code.isupper() and len(code) < 64 else "SCK_CAPTURE_FAILED", {}
         w, h = int(header["width"]), int(header["height"])

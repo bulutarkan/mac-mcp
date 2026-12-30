@@ -902,6 +902,7 @@ def _capture_window(
         metadata["reason_code"] = reason_code or "WINDOW_CAPTURE_TARGET_UNAVAILABLE"
         return None, metadata["reason_code"], metadata
 
+    legacy_timeout = timeout_s
     if screen_capture_kit.enabled() and resolution.get("frame"):
         data, reason, details = screen_capture_kit.capture(
             pid, window_id, resolution["frame"], _SCREENSHOT_MAX_DIMENSION, _SCREENSHOT_MAX_BYTES,
@@ -925,6 +926,10 @@ def _capture_window(
         current_id, current_error, _current = _resolve_native_window_id(pid, window, timeout_s=min(5.0, remaining))
         if current_id != window_id:
             metadata["reason_code"] = current_error or "WINDOW_CAPTURE_TARGET_CHANGED"
+            return None, metadata["reason_code"], metadata
+        legacy_timeout = timeout_s - (time.monotonic() - started)
+        if legacy_timeout <= 0.1:
+            metadata["reason_code"] = "WINDOW_CAPTURE_TIMEOUT"
             return None, metadata["reason_code"], metadata
 
     fd, path = tempfile.mkstemp(prefix="mac-mcp-window-", suffix=".jpg")
@@ -950,7 +955,7 @@ def _capture_window(
         cleanup_token = register_cancellation_cleanup(lambda: _terminate_process_group(proc))
         cancellation_checkpoint()
         try:
-            _, stderr = proc.communicate(timeout=_operation_timeout(None, timeout_s))
+            _, stderr = proc.communicate(timeout=_operation_timeout(None, legacy_timeout))
             cancellation_checkpoint()
         except ToolCancelledError:
             _terminate_process_group(proc)

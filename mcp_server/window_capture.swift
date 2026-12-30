@@ -49,9 +49,10 @@ final class Capturer {
                 filter=c.1
             } else {
                 let content=try await SCShareableContent.excludingDesktopWindows(false,onScreenWindowsOnly:false)
+                guard t.stillTarget() else { cached=nil; return .fail("SCK_TARGET_CHANGED") }
                 guard let window=content.windows.first(where:{
                     $0.windowID==t.id && $0.owningApplication?.processID==t.pid && $0.windowLayer==0 && t.matches($0.frame)
-                }),t.stillTarget() else { cached=nil; return .fail("SCK_TARGET_CHANGED") }
+                }) else { cached=nil; return .fail("SCK_WINDOW_NOT_SHAREABLE") }
                 filter=SCContentFilter(desktopIndependentWindow:window); cached=(t,filter,Date())
             }
             let scale=min(CGFloat(filter.pointPixelScale),CGFloat(t.edge)/max(t.frame.width,t.frame.height))

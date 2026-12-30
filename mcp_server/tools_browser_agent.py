@@ -1479,7 +1479,7 @@ def _browser_observe_locked(
         gate_key = None
         prior_visual = None
         if _norm_browser(browser) == "Safari" and tab_handle and visual == "viewport" and visual_frame_gate.enabled():
-            context = json.dumps({k: payload.get(k) for k in ("url", "viewport", "scroll")}, sort_keys=True)
+            context = json.dumps({k: payload.get(k) for k in ("url", "viewport", "scroll", "window_metrics", "scope")}, sort_keys=True)
             gate_key = visual_frame_gate.key_for(_perception_owner_key(), browser, tab_handle,
                                                  current_frame_scope() or "", visual, element_id or "", context)
             if previous_observation_id and _browser_observation_owned_by_current(previous_observation_id):
